@@ -110,6 +110,63 @@ def save_config(cfg):
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+# ─── 主题色板 ────────────────────────────────────────────────────────────────
+THEMES = {
+    "dark": {
+        "bg": "#0f1419",
+        "panel_bg": "#1a2332",
+        "heading_bg": "#243447",
+        "term_bg": "#0a0e14",
+        "border": "#2a3a4f",
+        "fg": "#d8e0e8",
+        "dim": "#7a8693",
+        "accent": "#4ec9ff",
+        "selection": "#1e4d6b",
+        "selection_fg": "#ffffff",
+        "tab_bg": "#1a2332",
+        "tab_active_bg": "#243447",
+        "btn_bg": "#243447",
+        "btn_hover": "#2d4259",
+        "btn_fg": "#d8e0e8",
+        "btn_active_fg": "#ffffff",
+        "btn_color_fg": "#0f1419",
+        "info": "#4ec9ff",
+        "success": "#4ec9b0",
+        "success_hover": "#3aa68f",
+        "warning": "#e6a23c",
+        "warning_hover": "#c98621",
+        "danger": "#f04a4a",
+        "danger_hover": "#c93838",
+    },
+    "light": {
+        "bg": "#f5f7fa",
+        "panel_bg": "#ffffff",
+        "heading_bg": "#eaedf2",
+        "term_bg": "#fafbfc",
+        "border": "#dfe3e8",
+        "fg": "#1f2937",
+        "dim": "#6b7280",
+        "accent": "#2563eb",
+        "selection": "#dbeafe",
+        "selection_fg": "#1e3a8a",
+        "tab_bg": "#eaedf2",
+        "tab_active_bg": "#ffffff",
+        "btn_bg": "#e5e9f0",
+        "btn_hover": "#d8dde6",
+        "btn_fg": "#1f2937",
+        "btn_active_fg": "#0f172a",
+        "btn_color_fg": "#ffffff",
+        "info": "#2563eb",
+        "success": "#10b981",
+        "success_hover": "#059669",
+        "warning": "#f59e0b",
+        "warning_hover": "#d97706",
+        "danger": "#ef4444",
+        "danger_hover": "#dc2626",
+    },
+}
+
+
 # ─── Database Layer ──────────────────────────────────────────────────────────
 
 DB_SCHEMA = """
@@ -273,14 +330,35 @@ def db_update_token(conn, row_id, access_token, refresh_token, expires_at):
 # ─── API Layer ───────────────────────────────────────────────────────────────
 
 def http_post(url, body, headers=None):
+    """优先用 curl_cffi（带 chrome 指纹）访问 AWS 端点，失败时回退到 urllib。"""
     all_headers = {"Content-Type": "application/json"}
     if headers:
         all_headers.update(headers)
+    try:
+        from curl_cffi import requests as _creq
+        r = _creq.post(url, json=body, headers=all_headers,
+                       timeout=30, impersonate="chrome120", verify=True)
+        if 200 <= r.status_code < 300:
+            try:
+                return {"ok": True, "data": r.json(), "status": r.status_code}
+            except Exception:
+                return {"ok": True, "data": {}, "status": r.status_code}
+        try:
+            err_data = r.json()
+        except Exception:
+            err_data = {"raw": r.text[:500]}
+        return {"ok": False, "error": err_data, "status": r.status_code}
+    except ImportError:
+        pass
+    except Exception as e:
+        # curl_cffi 网络层异常时也回退到 urllib
+        last_err = e
+
     req = urllib.request.Request(
         url, data=json.dumps(body).encode(), headers=all_headers, method="POST"
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             return {"ok": True, "data": json.loads(resp.read()), "status": resp.status}
     except urllib.error.HTTPError as e:
         error_body = e.read().decode()
@@ -294,12 +372,32 @@ def http_post(url, body, headers=None):
 
 
 def http_get(url, headers=None):
+    """优先用 curl_cffi 访问，失败时回退到 urllib。"""
     all_headers = {}
     if headers:
         all_headers.update(headers)
+    try:
+        from curl_cffi import requests as _creq
+        r = _creq.get(url, headers=all_headers, timeout=30,
+                      impersonate="chrome120", verify=True)
+        if 200 <= r.status_code < 300:
+            try:
+                return {"ok": True, "data": r.json(), "status": r.status_code}
+            except Exception:
+                return {"ok": True, "data": {}, "status": r.status_code}
+        try:
+            err_data = r.json()
+        except Exception:
+            err_data = {"raw": r.text[:500]}
+        return {"ok": False, "error": err_data, "status": r.status_code}
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
     req = urllib.request.Request(url, headers=all_headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             return {"ok": True, "data": json.loads(resp.read()), "status": resp.status}
     except urllib.error.HTTPError as e:
         error_body = e.read().decode()
@@ -323,7 +421,7 @@ def refresh_social_token(refresh_token):
             "refreshToken": d["refreshToken"],
             "expiresIn": d.get("expiresIn", 3600),
         }
-    return None
+    return {"error": _format_refresh_error(result)}
 
 
 def refresh_idc_token(client_id, client_secret, refresh_token, region="us-east-1"):
@@ -343,7 +441,26 @@ def refresh_idc_token(client_id, client_secret, refresh_token, region="us-east-1
             "expiresIn": d.get("expiresIn", 3600),
             "idToken": d.get("idToken", ""),
         }
-    return None
+    return {"error": _format_refresh_error(result)}
+
+
+def _format_refresh_error(result):
+    """把 http_post 的错误结果转成可读的中文短描述"""
+    status = result.get("status", 0)
+    err = result.get("error") or {}
+    code = err.get("__type") or err.get("error") or err.get("code") or ""
+    msg = err.get("message") or err.get("error_description") or err.get("Message") or err.get("raw") or ""
+    if isinstance(msg, str):
+        msg = msg.strip()[:120]
+    if status == 0:
+        return f"网络异常: {msg or err.get('message', '')}"[:160]
+    if "InvalidGrant" in code:
+        return f"RT 已过期或被吊销 (HTTP {status})"
+    if "InvalidClient" in code or "UnauthorizedClient" in code:
+        return f"client 凭证失效 (HTTP {status})"
+    if status == 400 and not code:
+        return f"HTTP 400  {msg}"
+    return f"HTTP {status} {code} {msg}".strip()
 
 
 def decode_jwt_email(token):
@@ -514,10 +631,11 @@ def do_refresh_token(row):
     auth_method = row["authMethod"]
     if auth_method == "social":
         result = refresh_social_token(row["refreshToken"])
-        if result:
+        if result and result.get("accessToken"):
             expires_at = (datetime.now() + timedelta(seconds=result["expiresIn"])).strftime("%Y-%m-%d %H:%M:%S")
             return result["accessToken"], result["refreshToken"], expires_at, None
-        return None, None, None, "Social Token 刷新失败"
+        err = (result or {}).get("error") or "Social Token 刷新失败"
+        return None, None, None, err
     elif auth_method == "IdC":
         client_id = row["clientId"]
         client_secret = row["clientSecret"]
@@ -525,10 +643,11 @@ def do_refresh_token(row):
         if not client_id or not client_secret:
             return None, None, None, "缺少 clientId/clientSecret"
         result = refresh_idc_token(client_id, client_secret, row["refreshToken"], region)
-        if result:
+        if result and result.get("accessToken"):
             expires_at = (datetime.now() + timedelta(seconds=result["expiresIn"])).strftime("%Y-%m-%d %H:%M:%S")
             return result["accessToken"], result["refreshToken"], expires_at, None
-        return None, None, None, "IdC Token 刷新失败"
+        err = (result or {}).get("error") or "IdC Token 刷新失败"
+        return None, None, None, err
     return None, None, None, f"未知认证方式: {auth_method}"
 
 
@@ -882,12 +1001,19 @@ class App(tk.Tk):
         self.title("Kiro Pro 账号管理工具 | 仅供学习研究，禁止出售、贩卖、用于商业用途")
         self.geometry("1100x720")
         self.minsize(900, 600)
-        self.configure(bg="#1a1a2e")
 
         self.conn = get_db()
         self.running = False
         self._lock = threading.Lock()
         self._auto_refresh_id = None
+
+        # 主题：从配置加载
+        cfg = load_config()
+        self.theme_name = cfg.get("theme", "dark")
+        self.theme = THEMES.get(self.theme_name, THEMES["dark"])
+        self._themed_text_widgets = []  # 跟踪需要重新着色的 Text/Frame 控件
+
+        self.configure(bg=self.theme["bg"])
 
         self._setup_styles()
         self._build_ui()
@@ -895,102 +1021,284 @@ class App(tk.Tk):
         self._refresh_local_status()
         self._start_auto_refresh()
 
+        # 系统托盘
+        self._tray_icon = None
+        self.protocol("WM_DELETE_WINDOW", self._on_close_window)
+
+    # ─── 主题切换 ─────────────────────────────────────────────────
+    def _toggle_theme(self):
+        self.theme_name = "light" if self.theme_name == "dark" else "dark"
+        self.theme = THEMES[self.theme_name]
+        cfg = load_config()
+        cfg["theme"] = self.theme_name
+        save_config(cfg)
+        self._apply_theme()
+
+    def _apply_theme(self):
+        """重新应用当前主题到所有控件"""
+        t = self.theme
+        self.configure(bg=t["bg"])
+        self._setup_styles()
+        # 更新所有跟踪的 Text/Frame
+        for widget, role in self._themed_text_widgets:
+            try:
+                if role == "term":
+                    widget.configure(bg=t["term_bg"], fg=t["term_fg"],
+                                     insertbackground=t["term_fg"])
+                elif role == "panel":
+                    widget.configure(bg=t["panel_bg"], fg=t["fg"],
+                                     insertbackground=t["fg"])
+                elif role == "log":
+                    widget.configure(bg=t["term_bg"], fg=t["dim"],
+                                     insertbackground=t["fg"])
+                elif role == "frame":
+                    widget.configure(bg=t["bg"])
+                elif role == "warn_label":
+                    widget.configure(bg=t["bg"], fg=t["danger"])
+                elif role == "paned":
+                    widget.configure(bg=t["bg"])
+            except Exception:
+                pass
+        # 更新 Text 标签颜色
+        self._reapply_text_tags()
+        # 更新主题切换按钮的图标
+        if hasattr(self, "_theme_btn"):
+            self._theme_btn.configure(text="🌙" if self.theme_name == "dark" else "☀")
+
+    def _reapply_text_tags(self):
+        """重新配置所有 Text 控件的语义标签颜色"""
+        t = self.theme
+        text_widgets = [
+            (getattr(self, "models_text", None),
+             {"title": ("accent", "bold"), "default": ("success", None),
+              "model": ("fg", None), "dim": ("dim", None)}),
+            (getattr(self, "log_text", None),
+             {"info": ("info", None), "success": ("success", None),
+              "error": ("danger", None), "warn": ("warning", None)}),
+            (getattr(self, "status_text", None),
+             {"key": ("accent", None), "val": ("fg", None),
+              "ok": ("success", None), "expired": ("danger", None)}),
+            (getattr(self, "_reg_term", None),
+             {"info": ("info", None), "ok": ("success", None),
+              "err": ("danger", None), "dbg": ("dim", None),
+              "highlight": ("warning", None)}),
+            (getattr(self, "_ml_term", None),
+             {"info": ("info", None), "ok": ("success", None),
+              "err": ("danger", None), "dbg": ("dim", None)}),
+        ]
+        for widget, tags in text_widgets:
+            if widget is None:
+                continue
+            for tag, (color_key, weight) in tags.items():
+                cfg = {"foreground": t.get(color_key, t["fg"])}
+                if weight == "bold":
+                    cfg["font"] = ("Consolas", 9, "bold")
+                try:
+                    widget.tag_configure(tag, **cfg)
+                except Exception:
+                    pass
+
     def _setup_styles(self):
+        t = self.theme
         style = ttk.Style(self)
         style.theme_use("clam")
 
-        style.configure(".", background="#1a1a2e", foreground="#e0e0e0")
-        style.configure("TFrame", background="#1a1a2e")
-        style.configure("TLabelframe", background="#1a1a2e", foreground="#e0e0e0")
-        style.configure("TLabelframe.Label", background="#1a1a2e", foreground="#00d2ff",
+        style.configure(".", background=t["bg"], foreground=t["fg"])
+        style.configure("TFrame", background=t["bg"])
+        style.configure("TLabelframe", background=t["bg"], foreground=t["fg"],
+                        bordercolor=t["border"])
+        style.configure("TLabelframe.Label", background=t["bg"], foreground=t["accent"],
                         font=("Microsoft YaHei UI", 9, "bold"))
-        style.configure("TLabel", background="#1a1a2e", foreground="#e0e0e0",
+        style.configure("TLabel", background=t["bg"], foreground=t["fg"],
                         font=("Microsoft YaHei UI", 9))
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 14, "bold"), foreground="#00d2ff")
-        style.configure("Stats.TLabel", font=("Microsoft YaHei UI", 9), foreground="#b0b0b0")
-        style.configure("Status.TLabel", font=("Consolas", 9), foreground="#8b949e")
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 14, "bold"),
+                        foreground=t["accent"])
+        style.configure("Stats.TLabel", font=("Microsoft YaHei UI", 9), foreground=t["dim"])
+        style.configure("Status.TLabel", font=("Consolas", 9), foreground=t["dim"])
 
-        style.configure("TButton", font=("Microsoft YaHei UI", 9), padding=(10, 5))
+        style.configure("TButton", font=("Microsoft YaHei UI", 9), padding=(12, 6),
+                        borderwidth=0, focusthickness=0)
         style.map("TButton",
-            background=[("active", "#16213e"), ("!active", "#0f3460")],
-            foreground=[("active", "#ffffff"), ("!active", "#e0e0e0")],
+            background=[("active", t["btn_hover"]), ("!active", t["btn_bg"])],
+            foreground=[("active", t["btn_active_fg"]), ("!active", t["btn_fg"])],
         )
-        style.configure("Green.TButton", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("Green.TButton", font=("Microsoft YaHei UI", 9, "bold"),
+                        borderwidth=0)
         style.map("Green.TButton",
-            background=[("active", "#1b8a5a"), ("!active", "#2ecc71")],
-            foreground=[("active", "#ffffff"), ("!active", "#1a1a2e")],
+            background=[("active", t["success_hover"]), ("!active", t["success"])],
+            foreground=[("active", "#ffffff"), ("!active", t["btn_color_fg"])],
         )
-        style.configure("Orange.TButton", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("Orange.TButton", font=("Microsoft YaHei UI", 9, "bold"),
+                        borderwidth=0)
         style.map("Orange.TButton",
-            background=[("active", "#d68910"), ("!active", "#f39c12")],
-            foreground=[("active", "#ffffff"), ("!active", "#1a1a2e")],
+            background=[("active", t["warning_hover"]), ("!active", t["warning"])],
+            foreground=[("active", "#ffffff"), ("!active", t["btn_color_fg"])],
         )
-        style.configure("Red.TButton", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("Red.TButton", font=("Microsoft YaHei UI", 9, "bold"),
+                        borderwidth=0)
         style.map("Red.TButton",
-            background=[("active", "#c0392b"), ("!active", "#f85149")],
-            foreground=[("active", "#ffffff"), ("!active", "#1a1a2e")],
+            background=[("active", t["danger_hover"]), ("!active", t["danger"])],
+            foreground=[("active", "#ffffff"), ("!active", t["btn_color_fg"])],
+        )
+        # 主题切换按钮（朴素，无背景色变化）
+        style.configure("Theme.TButton", font=("Microsoft YaHei UI", 11),
+                        padding=(8, 4), borderwidth=0)
+        style.map("Theme.TButton",
+            background=[("active", t["panel_bg"]), ("!active", t["bg"])],
+            foreground=[("active", t["accent"]), ("!active", t["fg"])],
         )
 
         style.configure("Treeview",
-            background="#16213e", foreground="#e0e0e0", fieldbackground="#16213e",
-            font=("Consolas", 9), rowheight=24,
+            background=t["panel_bg"], foreground=t["fg"], fieldbackground=t["panel_bg"],
+            font=("Consolas", 9), rowheight=26, borderwidth=0,
         )
         style.configure("Treeview.Heading",
-            background="#0f3460", foreground="#00d2ff",
-            font=("Microsoft YaHei UI", 9, "bold"),
+            background=t["heading_bg"], foreground=t["accent"],
+            font=("Microsoft YaHei UI", 9, "bold"), borderwidth=0,
         )
-        style.map("Treeview", background=[("selected", "#1a5276")])
+        style.map("Treeview", background=[("selected", t["selection"])],
+                              foreground=[("selected", t["selection_fg"])])
 
-        style.configure("TNotebook", background="#1a1a2e")
-        style.configure("TNotebook.Tab", font=("Microsoft YaHei UI", 10), padding=(15, 5))
+        style.configure("TNotebook", background=t["bg"], borderwidth=0, tabmargins=(0, 6, 0, 0))
+        style.configure("TNotebook.Tab", font=("Microsoft YaHei UI", 10),
+                        padding=(18, 8), borderwidth=0)
         style.map("TNotebook.Tab",
-            background=[("selected", "#0f3460"), ("!selected", "#16213e")],
-            foreground=[("selected", "#00d2ff"), ("!selected", "#8b949e")],
+            background=[("selected", t["tab_active_bg"]), ("!selected", t["tab_bg"])],
+            foreground=[("selected", t["accent"]), ("!selected", t["dim"])],
         )
         style.configure("TEntry",
-            fieldbackground="#16213e", foreground="#e0e0e0", insertcolor="#e0e0e0",
-            font=("Consolas", 9))
+            fieldbackground=t["panel_bg"], foreground=t["fg"], insertcolor=t["fg"],
+            font=("Consolas", 9), borderwidth=1, bordercolor=t["border"])
         style.configure("TCombobox",
-            fieldbackground="#16213e", foreground="#e0e0e0",
-            background="#0f3460", arrowcolor="#00d2ff",
-            font=("Microsoft YaHei UI", 9))
+            fieldbackground=t["panel_bg"], foreground=t["fg"],
+            background=t["btn_bg"], arrowcolor=t["accent"],
+            font=("Microsoft YaHei UI", 9), borderwidth=0)
         style.map("TCombobox",
-            fieldbackground=[("readonly", "#16213e"), ("disabled", "#111122")],
-            foreground=[("readonly", "#e0e0e0"), ("disabled", "#666666")],
-            selectbackground=[("readonly", "#1a5276")],
-            selectforeground=[("readonly", "#ffffff")],
+            fieldbackground=[("readonly", t["panel_bg"]), ("disabled", t["bg"])],
+            foreground=[("readonly", t["fg"]), ("disabled", t["dim"])],
+            selectbackground=[("readonly", t["selection"])],
+            selectforeground=[("readonly", t["selection_fg"])],
         )
-        self.option_add("*TCombobox*Listbox.background", "#16213e")
-        self.option_add("*TCombobox*Listbox.foreground", "#e0e0e0")
-        self.option_add("*TCombobox*Listbox.selectBackground", "#1a5276")
-        self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
-        style.configure("TCheckbutton", background="#1a1a2e", foreground="#e0e0e0",
+        self.option_add("*TCombobox*Listbox.background", t["panel_bg"])
+        self.option_add("*TCombobox*Listbox.foreground", t["fg"])
+        self.option_add("*TCombobox*Listbox.selectBackground", t["selection"])
+        self.option_add("*TCombobox*Listbox.selectForeground", t["selection_fg"])
+        style.configure("TCheckbutton", background=t["bg"], foreground=t["fg"],
             font=("Microsoft YaHei UI", 9))
         style.map("TCheckbutton",
-            background=[("active", "#1a1a2e"), ("!active", "#1a1a2e")],
-            foreground=[("active", "#00d2ff"), ("!active", "#e0e0e0")],
-            indicatorcolor=[("selected", "#00d2ff"), ("!selected", "#16213e")],
+            background=[("active", t["bg"]), ("!active", t["bg"])],
+            foreground=[("active", t["accent"]), ("!active", t["fg"])],
+            indicatorcolor=[("selected", t["accent"]), ("!selected", t["panel_bg"])],
         )
-        style.configure("Horizontal.TProgressbar", troughcolor="#16213e", background="#2ecc71")
+        style.configure("Horizontal.TProgressbar",
+                        troughcolor=t["panel_bg"], background=t["success"],
+                        borderwidth=0, lightcolor=t["success"], darkcolor=t["success"])
+
+    # ─── 系统托盘 ─────────────────────────────────────────────────
+    def _on_close_window(self):
+        """关闭按钮 → 询问是否最小化到托盘"""
+        from tkinter import messagebox
+        choice = messagebox.askyesnocancel(
+            "退出确认",
+            "是否最小化到系统托盘?\n\n是 - 最小化到托盘\n否 - 退出程序",
+            icon="question",
+        )
+        if choice is None:
+            return
+        if choice:
+            self._minimize_to_tray()
+        else:
+            self._quit_app()
+
+    def _minimize_to_tray(self):
+        """隐藏主窗口并在系统托盘显示图标"""
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+        except ImportError:
+            from tkinter import messagebox
+            messagebox.showwarning("提示", "未安装 pystray/Pillow，使用普通最小化")
+            self.iconify()
+            return
+
+        if self._tray_icon is None:
+            # 生成简单的托盘图标
+            img = Image.new("RGB", (64, 64), self.theme["accent"])
+            d = ImageDraw.Draw(img)
+            d.ellipse((10, 10, 54, 54), fill=self.theme["bg"])
+            d.text((20, 20), "K", fill=self.theme["accent"])
+
+            menu = pystray.Menu(
+                pystray.MenuItem("显示主窗口", self._tray_show, default=True),
+                pystray.MenuItem("退出", self._tray_exit),
+            )
+            self._tray_icon = pystray.Icon("KiroProManager", img, "Kiro Pro 账号管理", menu)
+            threading.Thread(target=self._tray_icon.run, daemon=True).start()
+
+        self.withdraw()
+
+    def _tray_show(self, icon=None, item=None):
+        self.after(0, self._restore_window)
+
+    def _restore_window(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+
+    def _tray_exit(self, icon=None, item=None):
+        if self._tray_icon:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        self.after(0, self._quit_app)
+
+    def _quit_app(self):
+        if self._tray_icon:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.destroy()
 
     def _build_ui(self):
+        t = self.theme
         header = ttk.Frame(self, padding=(20, 12))
         header.pack(fill="x")
         ttk.Label(header, text="Kiro Pro 账号管理工具", style="Title.TLabel").pack(side="left")
-        self.lbl_db_path = ttk.Label(header, text=f"数据库: {DB_PATH.name}", style="Stats.TLabel")
-        self.lbl_db_path.pack(side="right")
 
-        warn_frame = tk.Frame(self, bg="#1a1a2e")
+        # 右侧: 主题切换 + 数据库路径
+        right_box = ttk.Frame(header)
+        right_box.pack(side="right")
+        self.lbl_db_path = ttk.Label(right_box, text=f"数据库: {DB_PATH.name}", style="Stats.TLabel")
+        self.lbl_db_path.pack(side="right", padx=(8, 0))
+        self._theme_btn = ttk.Button(right_box,
+                                     text="🌙" if self.theme_name == "dark" else "☀",
+                                     style="Theme.TButton",
+                                     width=3, command=self._toggle_theme)
+        self._theme_btn.pack(side="right", padx=4)
+        self._minimize_btn = ttk.Button(right_box, text="—",
+                                        style="Theme.TButton",
+                                        width=3, command=self._minimize_to_tray)
+        self._minimize_btn.pack(side="right", padx=4)
+
+        warn_frame = tk.Frame(self, bg=t["bg"])
         warn_frame.pack(fill="x", padx=20)
-        tk.Label(warn_frame, text="⚠ 本程序仅供学习研究使用，严禁出售、贩卖、传播或用于任何商业用途，违者后果自负",
-                 bg="#1a1a2e", fg="#f85149", font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w")
+        warn_label = tk.Label(warn_frame,
+                 text="⚠ 本程序仅供学习研究使用，严禁出售、贩卖、传播或用于任何商业用途，违者后果自负",
+                 bg=t["bg"], fg=t["danger"], font=("Microsoft YaHei UI", 9, "bold"))
+        warn_label.pack(anchor="w")
+        self._themed_text_widgets.append((warn_frame, "frame"))
+        self._themed_text_widgets.append((warn_label, "warn_label"))
 
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=15, pady=(0, 10))
 
         self._build_tab_accounts()
-        self._build_tab_usage()
-        self._build_tab_batch()
         self._build_tab_local()
         self._build_tab_register()
         self._build_tab_manual_login()
@@ -1011,10 +1319,35 @@ class App(tk.Tk):
                    command=self._export_json).pack(side="left", padx=5)
         ttk.Button(toolbar, text="删除选中", style="Red.TButton",
                    command=self._delete_selected).pack(side="left", padx=5)
-        ttk.Button(toolbar, text="刷新Token",
+        ttk.Button(toolbar, text="刷新选中",
                    command=self._refresh_selected_token).pack(side="left", padx=5)
+        ttk.Button(toolbar, text="刷新全部",
+                   command=self._refresh_all_tokens).pack(side="left", padx=5)
         ttk.Button(toolbar, text="健康检查", style="Orange.TButton",
                    command=self._health_check).pack(side="left", padx=5)
+
+        toolbar2 = ttk.Frame(tab)
+        toolbar2.pack(fill="x", pady=(0, 4))
+        ttk.Button(toolbar2, text="全选",
+                   command=self._select_all_accounts).pack(side="left", padx=(0, 5))
+        ttk.Button(toolbar2, text="反选",
+                   command=self._invert_selection).pack(side="left", padx=5)
+        ttk.Button(toolbar2, text="复制选中JSON",
+                   command=self._copy_selected_json).pack(side="left", padx=5)
+        ttk.Button(toolbar2, text="复制选中邮箱",
+                   command=self._copy_selected_emails).pack(side="left", padx=5)
+        ttk.Button(toolbar2, text="查询选中额度",
+                   command=self._query_selected_usage).pack(side="left", padx=5)
+        ttk.Button(toolbar2, text="查询全部额度",
+                   command=self._query_all_usage).pack(side="left", padx=5)
+        ttk.Button(toolbar2, text="批量开启超额", style="Green.TButton",
+                   command=self._batch_enable_overage).pack(side="left", padx=5)
+        ttk.Button(toolbar2, text="注入选中到本地", style="Orange.TButton",
+                   command=self._inject_selected).pack(side="left", padx=5)
+        ttk.Button(toolbar2, text="总账号详情分析",
+                   command=self._show_account_analytics).pack(side="left", padx=5)
+        self.lbl_sel_info = ttk.Label(toolbar2, text="", style="Stats.TLabel")
+        self.lbl_sel_info.pack(side="right")
 
         cfg = load_config()
         ttk.Label(toolbar, text="自动刷新:").pack(side="left", padx=(15, 0))
@@ -1037,7 +1370,8 @@ class App(tk.Tk):
 
         # PanedWindow: top = account tree, bottom = models + log
         paned = tk.PanedWindow(tab, orient=tk.VERTICAL, sashwidth=6,
-                               bg="#1a1a2e", sashrelief="flat", opaqueresize=False)
+                               bg=self.theme["bg"], sashrelief="flat", opaqueresize=False)
+        self._themed_text_widgets.append((paned, "paned"))
         paned.pack(fill="both", expand=True)
 
         # Top pane: account tree
@@ -1077,22 +1411,28 @@ class App(tk.Tk):
                    command=self._query_selected_models).pack(side="left", padx=8)
 
         self.models_frame = ttk.Frame(bottom_frame)
-        self.models_text = tk.Text(self.models_frame, bg="#0d1117", fg="#e0e0e0",
-                                   font=("Consolas", 9), insertbackground="#e0e0e0",
-                                   relief="flat", wrap="word", height=8)
+        t = self.theme
+        self.models_text = tk.Text(self.models_frame, bg=t["term_bg"], fg=t["fg"],
+                                   font=("Consolas", 9), insertbackground=t["fg"],
+                                   relief="flat", wrap="word", height=8,
+                                   highlightthickness=0, borderwidth=0)
         models_scroll = ttk.Scrollbar(self.models_frame, orient="vertical",
                                       command=self.models_text.yview)
         self.models_text.configure(yscrollcommand=models_scroll.set)
         self.models_text.pack(side="left", fill="both", expand=True)
         models_scroll.pack(side="right", fill="y")
-        self.models_text.tag_configure("title", foreground="#00d2ff", font=("Consolas", 9, "bold"))
-        self.models_text.tag_configure("default", foreground="#2ecc71")
-        self.models_text.tag_configure("model", foreground="#e0e0e0")
-        self.models_text.tag_configure("dim", foreground="#8b949e")
+        self.models_text.tag_configure("title", foreground=t["accent"], font=("Consolas", 9, "bold"))
+        self.models_text.tag_configure("default", foreground=t["success"])
+        self.models_text.tag_configure("model", foreground=t["fg"])
+        self.models_text.tag_configure("dim", foreground=t["dim"])
+        self._themed_text_widgets.append((self.models_text, "panel"))
 
         self.acc_tree.bind("<<TreeviewSelect>>", self._on_acc_select)
         self.acc_tree.bind("<Button-3>", self._on_acc_right_click)
         self.acc_tree.bind("<Double-1>", self._on_acc_double_click)
+        self.acc_tree.bind("<Control-a>", lambda e: self._select_all_accounts())
+        self.acc_tree.bind("<Control-c>", lambda e: self._copy_selected_json())
+        self.acc_tree.bind("<Delete>", lambda e: self._delete_selected())
 
         # Log panel
         self._log_label = ttk.Label(bottom_frame, text="操作日志", style="Stats.TLabel")
@@ -1100,145 +1440,24 @@ class App(tk.Tk):
         log_frame = ttk.Frame(bottom_frame)
         log_frame.pack(fill="both", expand=True)
 
-        self.log_text = tk.Text(log_frame, bg="#0d1117", fg="#8b949e",
-                                font=("Consolas", 9), insertbackground="#e0e0e0",
-                                relief="flat", wrap="word", height=4)
+        self.log_text = tk.Text(log_frame, bg=t["term_bg"], fg=t["dim"],
+                                font=("Consolas", 9), insertbackground=t["fg"],
+                                relief="flat", wrap="word", height=4,
+                                highlightthickness=0, borderwidth=0)
         log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scroll.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
 
-        self.log_text.tag_configure("info", foreground="#58a6ff")
-        self.log_text.tag_configure("success", foreground="#2ecc71")
-        self.log_text.tag_configure("error", foreground="#f85149")
-        self.log_text.tag_configure("warn", foreground="#f39c12")
+        self.log_text.tag_configure("info", foreground=t["info"])
+        self.log_text.tag_configure("success", foreground=t["success"])
+        self.log_text.tag_configure("error", foreground=t["danger"])
+        self.log_text.tag_configure("warn", foreground=t["warning"])
+        self._themed_text_widgets.append((self.log_text, "log"))
 
         paned.add(bottom_frame, minsize=80)
 
-    # ─── Tab 2: 额度查询 ─────────────────────────────────────────────────
-    def _build_tab_usage(self):
-        tab = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(tab, text="  额度查询  ")
-
-        toolbar = ttk.Frame(tab)
-        toolbar.pack(fill="x", pady=(0, 8))
-
-        ttk.Button(toolbar, text="查询所有账号额度", style="Green.TButton",
-                   command=self._query_all_usage).pack(side="left", padx=(0, 5))
-        ttk.Button(toolbar, text="查询选中账号",
-                   command=self._query_selected_usage).pack(side="left", padx=5)
-        self.lbl_usage_stats = ttk.Label(toolbar, text="", style="Stats.TLabel")
-        self.lbl_usage_stats.pack(side="right")
-
-        self.usage_progress = ttk.Progressbar(tab, mode="determinate",
-                                              style="Horizontal.TProgressbar")
-        self.usage_progress.pack(fill="x", pady=(0, 8))
-
-        table_frame = ttk.Frame(tab)
-        table_frame.pack(fill="both", expand=True)
-
-        columns = ("id", "email", "provider", "subscription", "used", "limit", "overage_used",
-                   "overage_cap", "overage_cost", "overage_status")
-        self.usage_tree = ttk.Treeview(table_frame, columns=columns, show="headings",
-                                       selectmode="browse")
-        usage_col_cfg = [
-            ("id", "ID", 35), ("email", "邮箱", 170), ("provider", "登录方式", 65),
-            ("subscription", "订阅", 60), ("used", "已用额度", 70), ("limit", "总额度", 65),
-            ("overage_used", "超额已用", 70), ("overage_cap", "超额上限", 70),
-            ("overage_cost", "费用($)", 70), ("overage_status", "超额状态", 75),
-        ]
-        for cid, heading, width in usage_col_cfg:
-            self.usage_tree.heading(cid, text=heading)
-            self.usage_tree.column(cid, width=width, minwidth=35)
-
-        usage_scroll = ttk.Scrollbar(table_frame, orient="vertical",
-                                     command=self.usage_tree.yview)
-        self.usage_tree.configure(yscrollcommand=usage_scroll.set)
-        self.usage_tree.pack(side="left", fill="both", expand=True)
-        usage_scroll.pack(side="right", fill="y")
-
-        # Detail panel
-        ttk.Label(tab, text="详细信息", style="Stats.TLabel").pack(anchor="w", pady=(8, 2))
-        detail_frame = ttk.Frame(tab)
-        detail_frame.pack(fill="x")
-
-        self.usage_detail = tk.Text(detail_frame, bg="#0d1117", fg="#8b949e",
-                                    font=("Consolas", 9), insertbackground="#e0e0e0",
-                                    relief="flat", wrap="word", height=6)
-        detail_scroll = ttk.Scrollbar(detail_frame, orient="vertical",
-                                      command=self.usage_detail.yview)
-        self.usage_detail.configure(yscrollcommand=detail_scroll.set)
-        self.usage_detail.pack(side="left", fill="both", expand=True)
-        detail_scroll.pack(side="right", fill="y")
-
-        self.usage_detail.tag_configure("key", foreground="#00d2ff")
-        self.usage_detail.tag_configure("val", foreground="#e0e0e0")
-        self.usage_detail.tag_configure("warn", foreground="#f39c12")
-        self.usage_detail.tag_configure("ok", foreground="#2ecc71")
-
-        self.usage_tree.bind("<<TreeviewSelect>>", self._on_usage_select)
-
-    # ─── Tab 3: 批量操作 ─────────────────────────────────────────────────
-    def _build_tab_batch(self):
-        tab = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(tab, text="  批量操作  ")
-
-        toolbar = ttk.Frame(tab)
-        toolbar.pack(fill="x", pady=(0, 8))
-
-        ttk.Button(toolbar, text="批量开启超额", style="Green.TButton",
-                   command=self._batch_enable_overage).pack(side="left", padx=(0, 5))
-        ttk.Button(toolbar, text="注入选中账号到本地", style="Orange.TButton",
-                   command=self._inject_selected).pack(side="left", padx=5)
-
-        self.lbl_batch_stats = ttk.Label(toolbar, text="", style="Stats.TLabel")
-        self.lbl_batch_stats.pack(side="right")
-
-        self.batch_progress = ttk.Progressbar(tab, mode="determinate",
-                                              style="Horizontal.TProgressbar")
-        self.batch_progress.pack(fill="x", pady=(0, 8))
-
-        # Batch table
-        table_frame = ttk.Frame(tab)
-        table_frame.pack(fill="both", expand=True)
-
-        columns = ("id", "email", "provider", "operation", "result")
-        self.batch_tree = ttk.Treeview(table_frame, columns=columns, show="headings",
-                                       selectmode="extended")
-        batch_col_cfg = [
-            ("id", "ID", 35), ("email", "邮箱", 220), ("provider", "登录方式", 80),
-            ("operation", "操作", 120), ("result", "结果", 300),
-        ]
-        for cid, heading, width in batch_col_cfg:
-            self.batch_tree.heading(cid, text=heading)
-            self.batch_tree.column(cid, width=width, minwidth=35)
-
-        batch_scroll = ttk.Scrollbar(table_frame, orient="vertical",
-                                     command=self.batch_tree.yview)
-        self.batch_tree.configure(yscrollcommand=batch_scroll.set)
-        self.batch_tree.pack(side="left", fill="both", expand=True)
-        batch_scroll.pack(side="right", fill="y")
-
-        # Batch log
-        ttk.Label(tab, text="批量操作日志", style="Stats.TLabel").pack(anchor="w", pady=(8, 2))
-        blog_frame = ttk.Frame(tab)
-        blog_frame.pack(fill="x")
-
-        self.batch_log = tk.Text(blog_frame, bg="#0d1117", fg="#8b949e",
-                                 font=("Consolas", 9), insertbackground="#e0e0e0",
-                                 relief="flat", wrap="word", height=6)
-        blog_scroll = ttk.Scrollbar(blog_frame, orient="vertical",
-                                    command=self.batch_log.yview)
-        self.batch_log.configure(yscrollcommand=blog_scroll.set)
-        self.batch_log.pack(side="left", fill="both", expand=True)
-        blog_scroll.pack(side="right", fill="y")
-
-        self.batch_log.tag_configure("info", foreground="#58a6ff")
-        self.batch_log.tag_configure("success", foreground="#2ecc71")
-        self.batch_log.tag_configure("error", foreground="#f85149")
-        self.batch_log.tag_configure("warn", foreground="#f39c12")
-
-    # ─── Tab 4: 本地状态 ─────────────────────────────────────────────────
+    # ─── Tab 2: 本地状态 ───────────────────────────────────────────────
     def _build_tab_local(self):
         tab = ttk.Frame(self.notebook, padding=15)
         self.notebook.add(tab, text="  本地状态  ")
@@ -1246,14 +1465,17 @@ class App(tk.Tk):
         info_frame = ttk.LabelFrame(tab, text="当前 Kiro 本地 Token", padding=15)
         info_frame.pack(fill="x", pady=(0, 10))
 
-        self.status_text = tk.Text(info_frame, bg="#0d1117", fg="#e0e0e0",
+        t = self.theme
+        self.status_text = tk.Text(info_frame, bg=t["term_bg"], fg=t["fg"],
                                    font=("Consolas", 10), relief="flat",
-                                   wrap="word", height=12)
+                                   wrap="word", height=12,
+                                   highlightthickness=0, borderwidth=0)
         self.status_text.pack(fill="both", expand=True)
-        self.status_text.tag_configure("key", foreground="#00d2ff")
-        self.status_text.tag_configure("val", foreground="#e0e0e0")
-        self.status_text.tag_configure("ok", foreground="#2ecc71")
-        self.status_text.tag_configure("expired", foreground="#f85149")
+        self.status_text.tag_configure("key", foreground=t["accent"])
+        self.status_text.tag_configure("val", foreground=t["fg"])
+        self.status_text.tag_configure("ok", foreground=t["success"])
+        self.status_text.tag_configure("expired", foreground=t["danger"])
+        self._themed_text_widgets.append((self.status_text, "panel"))
 
         btn_frame = ttk.Frame(tab)
         btn_frame.pack(fill="x", pady=10)
@@ -1269,7 +1491,7 @@ class App(tk.Tk):
         ttk.Label(path_frame, text=f"存储路径: {KIRO_CACHE_DIR}",
                   style="Stats.TLabel").pack(anchor="w")
 
-    # ─── Tab 5: 自动注册 ─────────────────────────────────────────────────
+    # ─── Tab 3: 自动注册 ─────────────────────────────────────────────────
     def _build_tab_register(self):
         tab = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(tab, text="  自动注册  ")
@@ -1325,7 +1547,7 @@ class App(tk.Tk):
         current_provider = cfg.get("mail_provider", "shiromail")
         self._reg_mail_provider.set(self._reg_provider_display_map.get(current_provider, "ShiroMail"))
         self._reg_provider_combo.pack(side="left", padx=4)
-        ttk.Label(row0, text="(切换后需重新填写配置)", foreground="#8b949e").pack(side="left", padx=4)
+        ttk.Label(row0, text="(切换后需重新填写配置)", style="Stats.TLabel").pack(side="left", padx=4)
 
         row1 = ttk.Frame(mail_frame)
         row1.pack(fill="x", pady=2)
@@ -1349,10 +1571,7 @@ class App(tk.Tk):
         def _on_provider_change(*_):
             display = self._reg_mail_provider.get()
             name = self._reg_provider_name_map.get(display, "shiromail")
-            if name == "tempforward":
-                self._reg_mail_key_entry.configure(state="disabled")
-                self._reg_domain_combo.configure(state="disabled")
-            else:
+            if name == "shiromail":
                 self._reg_mail_key_entry.configure(state="normal")
                 self._reg_domain_combo.configure(state="readonly")
         self._reg_mail_provider.trace_add("write", _on_provider_change)
@@ -1367,14 +1586,14 @@ class App(tk.Tk):
         ttk.Label(cdk_row, text="CDK码:", width=8).pack(side="left")
         self._reg_cdk_code = tk.StringVar(value=cfg.get("cdk_code", ""))
         ttk.Entry(cdk_row, textvariable=self._reg_cdk_code, width=45).pack(side="left", padx=4)
-        ttk.Label(cdk_row, text="(格式: US-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)", foreground="#8b949e").pack(side="left", padx=4)
+        ttk.Label(cdk_row, text="(格式: US-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)", style="Stats.TLabel").pack(side="left", padx=4)
 
         yc_row = ttk.Frame(cdk_frame)
         yc_row.pack(fill="x", pady=2)
         ttk.Label(yc_row, text="YesCaptcha:", width=8).pack(side="left")
         self._reg_yescaptcha_key = tk.StringVar(value=cfg.get("yescaptcha_key", ""))
         ttk.Entry(yc_row, textvariable=self._reg_yescaptcha_key, width=45).pack(side="left", padx=4)
-        ttk.Label(yc_row, text="(API Key, 用于 hCaptcha 自动求解)", foreground="#8b949e").pack(side="left", padx=4)
+        ttk.Label(yc_row, text="(API Key, 用于 hCaptcha 自动求解)", style="Stats.TLabel").pack(side="left", padx=4)
 
         # RoxyBrowser 指纹浏览器配置
         roxy_row = ttk.Frame(cdk_frame)
@@ -1382,7 +1601,7 @@ class App(tk.Tk):
         ttk.Label(roxy_row, text="Roxy Key:", width=8).pack(side="left")
         self._reg_roxy_key = tk.StringVar(value=cfg.get("roxy_api_key", ""))
         ttk.Entry(roxy_row, textvariable=self._reg_roxy_key, width=45).pack(side="left", padx=4)
-        ttk.Label(roxy_row, text="(RoxyBrowser API Key, 勾选'指纹浏览器'时使用)", foreground="#8b949e").pack(side="left", padx=4)
+        ttk.Label(roxy_row, text="(RoxyBrowser API Key, 勾选'指纹浏览器'时使用)", style="Stats.TLabel").pack(side="left", padx=4)
 
         # 值变化时自动保存
         def _save_mail_config(*_):
@@ -1413,26 +1632,29 @@ class App(tk.Tk):
         term_frame = ttk.Frame(tab)
         term_frame.pack(fill="both", expand=True)
 
-        self._reg_term = tk.Text(term_frame, bg="#0d1117", fg="#c9d1d9",
-                                 font=("Consolas", 10), insertbackground="#c9d1d9",
-                                 relief="flat", wrap="word")
+        t = self.theme
+        self._reg_term = tk.Text(term_frame, bg=t["term_bg"], fg=t["fg"],
+                                 font=("Consolas", 10), insertbackground=t["fg"],
+                                 relief="flat", wrap="word",
+                                 highlightthickness=0, borderwidth=0)
         term_scroll = ttk.Scrollbar(term_frame, orient="vertical", command=self._reg_term.yview)
         self._reg_term.configure(yscrollcommand=term_scroll.set)
         self._reg_term.pack(side="left", fill="both", expand=True)
         term_scroll.pack(side="right", fill="y")
 
-        self._reg_term.tag_configure("info", foreground="#58a6ff")
-        self._reg_term.tag_configure("ok", foreground="#2ecc71")
-        self._reg_term.tag_configure("err", foreground="#f85149")
-        self._reg_term.tag_configure("dbg", foreground="#8b949e")
-        self._reg_term.tag_configure("highlight", foreground="#f0e68c")
+        self._reg_term.tag_configure("info", foreground=t["info"])
+        self._reg_term.tag_configure("ok", foreground=t["success"])
+        self._reg_term.tag_configure("err", foreground=t["danger"])
+        self._reg_term.tag_configure("dbg", foreground=t["dim"])
+        self._reg_term.tag_configure("highlight", foreground=t["warning"])
+        self._themed_text_widgets.append((self._reg_term, "term"))
 
         # Queue for thread-safe log delivery
         self._reg_queue = queue.Queue()
         self._reg_running = False
         self._reg_cancel = False
 
-    # ─── Tab 5 Actions: 自动注册 ─────────────────────────────────────────
+    # ─── Tab 3 Actions: 自动注册 ─────────────────────────────────────────
     def _reg_log(self, msg, level="info"):
         """Thread-safe log to registration terminal via queue."""
         self._reg_queue.put((msg, level))
@@ -1573,7 +1795,7 @@ class App(tk.Tk):
                     return "banned", "账号已被临时封禁 (TEMPORARILY_SUSPENDED)"
                 if usage.get("status") == 403:
                     return "banned", f"访问被拒绝 (HTTP 403)"
-            # 3) 检查是否有免费试用
+            # 3) 检查是否有免费试用 (API 预检)
             if pro_trial:
                 import kiro_subscribe
                 subs = kiro_subscribe.list_available_subscriptions(access_token, profile_arn, log=self._reg_log)
@@ -1589,9 +1811,12 @@ class App(tk.Tk):
                         pro_plan = plans[0]
                     if pro_plan:
                         pricing = pro_plan.get("pricing", {})
-                        amount = pricing.get("amount", -1)
-                        if amount is not None and float(amount) > 0:
-                            return "no_trial", f"该账号无免费试用 (价格: {amount} {pricing.get('currency', 'USD')})"
+                        amount = pricing.get("amount")
+                        # amount == 0 表示有试用; amount > 0 表示无试用; None/-1 表示未知(继续)
+                        if amount is not None and amount != -1 and float(amount) > 0:
+                            return "no_trial", f"该账号无免费试用 (今日应付: ${float(amount):.2f} {pricing.get('currency', 'USD')})"
+                        elif amount is not None and float(amount) == 0:
+                            self._reg_log(f"API 确认有 $0 试用资格", "ok")
             return "ok", ""
 
         def _do_import_and_subscribe(result, loop):
@@ -1941,7 +2166,22 @@ class App(tk.Tk):
         payment_url = token_result["url"]
         log(f"支付 URL: {payment_url[:80]}...", "info")
 
-        # Step 3: 使用 EFunCard + Stripe 自动支付
+        # Step 3: 预检查 — 打开 Stripe 页面判断是否 $0 试用
+        log("检测试用状态: 打开支付页面读取今日应付金额...", "info")
+        page_info = await kiro_subscribe.fetch_checkout_page_async(payment_url, log=log)
+        if page_info:
+            is_free = page_info.get("is_free_trial", False)
+            total_due = page_info.get("total_due_today", "unknown")
+            log(f"今日应付: {total_due}", "info")
+            if not is_free:
+                log(f"非 $0 试用 (今日应付: {total_due})，中止订阅，不消耗 CDK 卡", "err")
+                return
+            log("确认为 $0 免费试用，继续自动支付...", "ok")
+        else:
+            log("无法获取页面金额（可能链接已失效），中止", "err")
+            return
+
+        # Step 4: 使用 EFunCard + Stripe 自动支付
         captcha_cfg = {"yescaptcha_key": yescaptcha_key}
         pay_result = await auto_pay(
             payment_url, cdk_code, captcha_config=captcha_cfg, headless=True, log=log
@@ -1962,10 +2202,13 @@ class App(tk.Tk):
                 self.after(0, self._load_accounts_from_db)
             except Exception:
                 pass
+        elif pay_result and pay_result.get("status") == "not_free_trial":
+            log(f"此账号无免费试用资格: {pay_result.get('message', '')}", "err")
         else:
-            log(f"Pro 试用订阅未完成: {pay_result}", "err")
+            reason = pay_result.get("message", str(pay_result)) if pay_result else "未知错误"
+            log(f"Pro 试用订阅未完成: {reason}", "err")
 
-    # ─── Tab 6: 手动登录 ─────────────────────────────────────────────────
+    # ─── Tab 4: 手动登录 ─────────────────────────────────────────────────
     def _build_tab_manual_login(self):
         tab = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(tab, text="  手动登录  ")
@@ -2008,23 +2251,27 @@ class App(tk.Tk):
         term_frame = ttk.Frame(tab)
         term_frame.pack(fill="both", expand=True)
 
-        self._ml_term = tk.Text(term_frame, bg="#0d1117", fg="#c9d1d9",
-                                font=("Consolas", 9), wrap="word", height=15)
+        t = self.theme
+        self._ml_term = tk.Text(term_frame, bg=t["term_bg"], fg=t["fg"],
+                                font=("Consolas", 9), wrap="word", height=15,
+                                relief="flat", highlightthickness=0, borderwidth=0,
+                                insertbackground=t["fg"])
         ml_scroll = ttk.Scrollbar(term_frame, orient="vertical", command=self._ml_term.yview)
         self._ml_term.configure(yscrollcommand=ml_scroll.set)
         self._ml_term.pack(side="left", fill="both", expand=True)
         ml_scroll.pack(side="right", fill="y")
 
-        self._ml_term.tag_configure("info", foreground="#58a6ff")
-        self._ml_term.tag_configure("ok", foreground="#2ecc71")
-        self._ml_term.tag_configure("err", foreground="#f85149")
-        self._ml_term.tag_configure("dbg", foreground="#8b949e")
+        self._ml_term.tag_configure("info", foreground=t["info"])
+        self._ml_term.tag_configure("ok", foreground=t["success"])
+        self._ml_term.tag_configure("err", foreground=t["danger"])
+        self._ml_term.tag_configure("dbg", foreground=t["dim"])
+        self._themed_text_widgets.append((self._ml_term, "term"))
 
         self._ml_queue = queue.Queue()
         self._ml_running = False
         self._ml_cancel = False
 
-    # ─── Tab 6 Actions: 手动登录 ─────────────────────────────────────────
+    # ─── Tab 4 Actions: 手动登录 ─────────────────────────────────────────
     def _ml_log(self, msg, level="info"):
         self._ml_queue.put((msg, level))
 
@@ -2204,11 +2451,6 @@ class App(tk.Tk):
         ts = datetime.now().strftime("%H:%M:%S")
         self.log_text.insert("end", f"[{ts}] {msg}\n", tag)
         self.log_text.see("end")
-
-    def _blog(self, msg, tag="info"):
-        ts = datetime.now().strftime("%H:%M:%S")
-        self.batch_log.insert("end", f"[{ts}] {msg}\n", tag)
-        self.batch_log.see("end")
 
     # ─── Data Loading ────────────────────────────────────────────────────
     def _load_accounts_from_db(self):
@@ -2486,6 +2728,12 @@ class App(tk.Tk):
             self._show_cached_models()
 
     def _on_acc_select(self, event):
+        sel = self.acc_tree.selection()
+        count = len(sel)
+        if count > 0:
+            self.lbl_sel_info.configure(text=f"已选中 {count} 个账号")
+        else:
+            self.lbl_sel_info.configure(text="")
         if self._models_visible.get():
             self._show_cached_models()
 
@@ -2493,36 +2741,226 @@ class App(tk.Tk):
         iid = self.acc_tree.identify_row(event.y)
         if not iid:
             return
-        self.acc_tree.selection_set(iid)
+        if iid not in self.acc_tree.selection():
+            self.acc_tree.selection_set(iid)
+        sel = self.acc_tree.selection()
         menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label="查看账号密码", command=lambda: self._show_account_password(iid))
+        menu.add_command(label="复制账号 JSON", command=lambda: self._copy_account_json(iid))
         menu.add_command(label="复制邮箱", command=lambda: self._copy_field(iid, "email"))
         menu.add_command(label="复制密码", command=lambda: self._copy_field(iid, "password"))
+        menu.add_command(label="复制 Access Token", command=lambda: self._copy_field(iid, "accessToken"))
         menu.add_separator()
-        menu.add_command(label="删除", command=self._delete_selected)
+        if len(sel) > 1:
+            menu.add_command(label=f"复制选中 {len(sel)} 个账号 JSON", command=self._copy_selected_json)
+            menu.add_command(label=f"复制选中 {len(sel)} 个邮箱", command=self._copy_selected_emails)
+            menu.add_separator()
+        menu.add_command(label="查看账号详情", command=lambda: self._show_account_detail(iid))
+        menu.add_command(label="查询此账号额度", command=lambda: self._query_single_usage(iid))
+        menu.add_command(label="刷新此账号 Token", command=lambda: self._refresh_single_token(iid))
+        menu.add_command(label="注入此账号到本地", command=lambda: self._inject_single(iid))
+        menu.add_separator()
+        if len(sel) > 1:
+            menu.add_command(label=f"查询选中 {len(sel)} 个额度", command=self._query_selected_usage)
+            menu.add_command(label=f"批量开启超额 ({len(sel)} 个)", command=self._batch_enable_overage)
+            menu.add_separator()
+        menu.add_command(label="全选", command=self._select_all_accounts)
+        menu.add_command(label="反选", command=self._invert_selection)
+        menu.add_separator()
+        menu.add_command(label="删除选中", command=self._delete_selected)
         menu.tk_popup(event.x_root, event.y_root)
 
     def _on_acc_double_click(self, event):
         iid = self.acc_tree.identify_row(event.y)
         if iid:
-            self._show_account_password(iid)
+            self._show_account_detail(iid)
 
-    def _show_account_password(self, iid):
-        row = self.conn.execute("SELECT email, password FROM accounts WHERE id=?", (int(iid),)).fetchone()
+    def _show_account_detail(self, iid):
+        row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (int(iid),)).fetchone()
         if not row:
             return
-        email = row["email"] or "(未知)"
-        pwd = row["password"] or "(未保存)"
-        messagebox.showinfo("账号信息", f"邮箱: {email}\n密码: {pwd}")
+        info_lines = [
+            f"ID: {row['id']}",
+            f"邮箱: {row['email'] or '(未知)'}",
+            f"密码: {row['password'] or '(未保存)'}",
+            f"登录方式: {row['provider'] or '-'}",
+            f"认证类型: {row['authMethod'] or '-'}",
+            f"订阅: {format_subscription(row['subscription'])}",
+            f"超额状态: {row['overageStatus'] or '未开启'}",
+            f"用量: {row['currentUsage']}/{row['usageLimit']}",
+            f"Token过期: {row['expiresAt'] or '无'}",
+            f"Region: {row['region'] or '-'}",
+            f"创建时间: {row['createdAt'] or '-'}",
+            f"更新时间: {row['updatedAt'] or '-'}",
+        ]
+        messagebox.showinfo("账号详情", "\n".join(info_lines))
 
     def _copy_field(self, iid, field):
-        if field not in ("email", "password"):
-            return
-        row = self.conn.execute("SELECT email, password FROM accounts WHERE id=?", (int(iid),)).fetchone()
+        row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (int(iid),)).fetchone()
         if row and row[field]:
             self.clipboard_clear()
             self.clipboard_append(row[field])
-            self._log(f"已复制到剪贴板", "success")
+            self._log(f"已复制 {field} 到剪贴板", "success")
+
+    def _account_to_json_dict(self, row):
+        return {
+            "email": row["email"],
+            "password": row["password"] or "",
+            "provider": row["provider"],
+            "authMethod": row["authMethod"],
+            "accessToken": row["accessToken"],
+            "refreshToken": row["refreshToken"],
+            "expiresAt": row["expiresAt"],
+            "clientId": row["clientId"],
+            "clientSecret": row["clientSecret"],
+            "clientIdHash": row["clientIdHash"],
+            "region": row["region"],
+            "profileArn": row["profileArn"],
+            "userId": row["userId"],
+            "subscription": row["subscription"] or "",
+            "usageData": {
+                "usageBreakdownList": [{
+                    "usageLimit": row["usageLimit"],
+                    "currentUsage": row["currentUsage"],
+                    "overageCap": row["overageCap"],
+                    "currentOverages": row["currentOverages"],
+                    "overageCharges": row["overageCharges"],
+                }],
+                "overageConfiguration": {
+                    "overageStatus": row["overageStatus"] or "",
+                },
+            },
+        }
+
+    def _copy_account_json(self, iid):
+        row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (int(iid),)).fetchone()
+        if not row:
+            return
+        data = self._account_to_json_dict(row)
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self._log(f"已复制 {row['email']} 的 JSON 到剪贴板", "success")
+
+    def _copy_selected_json(self):
+        sel = self.acc_tree.selection()
+        if not sel:
+            messagebox.showwarning("提示", "请先选择账号")
+            return
+        accounts = []
+        for iid in sel:
+            row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (int(iid),)).fetchone()
+            if row:
+                accounts.append(self._account_to_json_dict(row))
+        if not accounts:
+            return
+        text = json.dumps(accounts, indent=2, ensure_ascii=False)
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self._log(f"已复制 {len(accounts)} 个账号 JSON 到剪贴板", "success")
+
+    def _copy_selected_emails(self):
+        sel = self.acc_tree.selection()
+        if not sel:
+            messagebox.showwarning("提示", "请先选择账号")
+            return
+        emails = []
+        for iid in sel:
+            row = self.conn.execute("SELECT email FROM accounts WHERE id=?", (int(iid),)).fetchone()
+            if row and row["email"]:
+                emails.append(row["email"])
+        if emails:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(emails))
+            self._log(f"已复制 {len(emails)} 个邮箱到剪贴板", "success")
+
+    def _select_all_accounts(self):
+        items = self.acc_tree.get_children()
+        if items:
+            self.acc_tree.selection_set(items)
+            self.lbl_sel_info.configure(text=f"已选中 {len(items)} 个账号")
+
+    def _invert_selection(self):
+        all_items = set(self.acc_tree.get_children())
+        selected = set(self.acc_tree.selection())
+        new_sel = all_items - selected
+        if new_sel:
+            self.acc_tree.selection_set(list(new_sel))
+        else:
+            self.acc_tree.selection_remove(*all_items)
+        count = len(new_sel)
+        self.lbl_sel_info.configure(text=f"已选中 {count} 个账号" if count else "")
+
+    def _refresh_single_token(self, iid):
+        row_id = int(iid)
+        row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (row_id,)).fetchone()
+        if not row:
+            return
+        self._log(f"正在刷新 {row['email']} 的 Token...")
+
+        def _do():
+            at, rt, ea, err = do_refresh_token(row)
+            if at:
+                db_update_token(self.conn, row_id, at, rt, ea)
+                _sync_subscription_after_refresh(self.conn, row, at)
+                updated = self.conn.execute("SELECT * FROM accounts WHERE id=?", (row_id,)).fetchone()
+                sub_display = format_subscription(updated["subscription"]) if updated else "-"
+                self.after(0, lambda: self.acc_tree.set(iid, "expires", ea))
+                self.after(0, lambda: self.acc_tree.set(iid, "status", "有效"))
+                self.after(0, lambda: self.acc_tree.set(iid, "subscription", sub_display))
+                self.after(0, lambda: self._log(f"{row['email']} Token 刷新成功", "success"))
+            else:
+                self.after(0, lambda: self.acc_tree.set(iid, "status", err or "失败"))
+                self.after(0, lambda: self._log(f"{row['email']}: {err}", "error"))
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _refresh_all_tokens(self):
+        rows = db_get_all(self.conn)
+        targets = [r for r in rows if r["refreshToken"]]
+        if not targets:
+            messagebox.showinfo("提示", "没有可刷新的账号")
+            return
+        if self.running:
+            return
+        self.running = True
+        self.acc_progress["value"] = 0
+        self.acc_progress["maximum"] = len(targets)
+        self._log(f"正在刷新全部 {len(targets)} 个账号的 Token...")
+
+        def _do():
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            success = 0
+
+            def _refresh_one(r):
+                at, rt, ea, err = do_refresh_token(r)
+                if at:
+                    db_update_token(self.conn, r["id"], at, rt, ea)
+                    _sync_subscription_after_refresh(self.conn, r, at)
+                    return r, True, ea, None
+                return r, False, None, err
+
+            with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+                futures = {pool.submit(_refresh_one, r): r for r in targets}
+                for i, fut in enumerate(as_completed(futures), 1):
+                    r, ok, ea, err = fut.result()
+                    iid = str(r["id"])
+                    if ok:
+                        updated = self.conn.execute("SELECT * FROM accounts WHERE id=?", (r["id"],)).fetchone()
+                        sub_display = format_subscription(updated["subscription"]) if updated else "-"
+                        self.after(0, lambda i2=iid, e=ea, s=sub_display: (
+                            self.acc_tree.set(i2, "expires", e),
+                            self.acc_tree.set(i2, "status", "有效"),
+                            self.acc_tree.set(i2, "subscription", s),
+                        ))
+                        success += 1
+                    else:
+                        self.after(0, lambda i2=iid: self.acc_tree.set(i2, "status", "失败"))
+                    self.after(0, lambda v=i: self.acc_progress.configure(value=v))
+
+            self.after(0, lambda: self._log(
+                f"全部刷新完成: {success}/{len(targets)} 成功",
+                "success" if success == len(targets) else "warn"))
+            self.running = False
+        threading.Thread(target=_do, daemon=True).start()
 
     def _show_cached_models(self):
         sel = self.acc_tree.selection()
@@ -2614,7 +3052,257 @@ class App(tk.Tk):
             if desc:
                 self.models_text.insert("end", f"    {desc}\n", "dim")
 
-    # ─── Tab 2 Actions: 额度查询 ─────────────────────────────────────────
+    # ─── Usage & Batch Actions (merged into accounts tab) ─────────────────
+    def _show_account_analytics(self):
+        """打开账号总览分析窗口，统计 token / 订阅 / 用量 / 超额等多维度数据"""
+        rows = db_get_all(self.conn)
+        if not rows:
+            messagebox.showinfo("提示", "数据库中无账号")
+            return
+
+        win = tk.Toplevel(self)
+        win.title("总账号详情分析")
+        win.geometry("780x620")
+        t = self.theme
+        win.configure(bg=t["bg"])
+
+        # 顶部标题
+        header = ttk.Frame(win, padding=(16, 12, 16, 8))
+        header.pack(fill="x")
+        ttk.Label(header, text="账号总览分析", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text=f"统计时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                  style="Stats.TLabel").pack(side="right")
+
+        # 统计内容
+        text = tk.Text(win, bg=t["term_bg"], fg=t["fg"],
+                       font=("Consolas", 10), insertbackground=t["fg"],
+                       relief="flat", wrap="word", padx=16, pady=12,
+                       highlightthickness=0, borderwidth=0)
+        scrollbar = ttk.Scrollbar(win, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scrollbar.set)
+        text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=(0, 8))
+        scrollbar.pack(side="right", fill="y", pady=(0, 8))
+
+        text.tag_configure("h1", foreground=t["accent"], font=("Consolas", 12, "bold"),
+                           spacing1=8, spacing3=4)
+        text.tag_configure("k", foreground=t["dim"])
+        text.tag_configure("v", foreground=t["fg"], font=("Consolas", 10, "bold"))
+        text.tag_configure("ok", foreground=t["success"], font=("Consolas", 10, "bold"))
+        text.tag_configure("warn", foreground=t["warning"], font=("Consolas", 10, "bold"))
+        text.tag_configure("err", foreground=t["danger"], font=("Consolas", 10, "bold"))
+        text.tag_configure("dim", foreground=t["dim"])
+        text.tag_configure("bar", foreground=t["accent"])
+
+        total = len(rows)
+
+        # ── 1. 概览 ──
+        valid_count = sum(1 for r in rows if not is_token_expired(r["expiresAt"]))
+        expired_count = total - valid_count
+        text.insert("end", "总览\n", "h1")
+        text.insert("end", f"  总账号数:        ", "k")
+        text.insert("end", f"{total}\n", "v")
+        text.insert("end", f"  Token 有效:      ", "k")
+        text.insert("end", f"{valid_count}", "ok")
+        if total:
+            text.insert("end", f"  ({valid_count*100/total:.1f}%)\n", "dim")
+        else:
+            text.insert("end", "\n")
+        text.insert("end", f"  Token 已过期:    ", "k")
+        text.insert("end", f"{expired_count}", "err" if expired_count else "v")
+        if total:
+            text.insert("end", f"  ({expired_count*100/total:.1f}%)\n", "dim")
+        else:
+            text.insert("end", "\n")
+
+        # ── 2. 登录方式分布 ──
+        providers = {}
+        for r in rows:
+            p = r["provider"] or "未知"
+            providers[p] = providers.get(p, 0) + 1
+        text.insert("end", "\n登录方式分布\n", "h1")
+        for p, c in sorted(providers.items(), key=lambda x: -x[1]):
+            pct = c * 100 / total if total else 0
+            bar = "█" * int(pct / 4)
+            text.insert("end", f"  {p:<14}", "k")
+            text.insert("end", f"{c:>4}", "v")
+            text.insert("end", f"  ({pct:5.1f}%)  ", "dim")
+            text.insert("end", f"{bar}\n", "bar")
+
+        # ── 3. 订阅状态分布 ──
+        subs = {}
+        for r in rows:
+            s = format_subscription(r["subscription"])
+            subs[s] = subs.get(s, 0) + 1
+        text.insert("end", "\n订阅状态\n", "h1")
+        sub_order = ["Power", "Pro+", "Pro", "Free", "-"]
+        sorted_subs = sorted(subs.items(),
+                             key=lambda x: sub_order.index(x[0]) if x[0] in sub_order else 99)
+        for s, c in sorted_subs:
+            pct = c * 100 / total if total else 0
+            bar = "█" * int(pct / 4)
+            tag = "ok" if s in ("Pro", "Pro+", "Power") else ("warn" if s == "Free" else "dim")
+            text.insert("end", f"  {s:<14}", "k")
+            text.insert("end", f"{c:>4}", tag)
+            text.insert("end", f"  ({pct:5.1f}%)  ", "dim")
+            text.insert("end", f"{bar}\n", "bar")
+
+        # ── 4. 超额状态分布 ──
+        overage = {"已开启": 0, "未开启": 0, "其他": 0}
+        for r in rows:
+            o = (r["overageStatus"] or "").upper()
+            if "ACTIVE" in o or "ENABLED" in o or "ON" in o:
+                overage["已开启"] += 1
+            elif not o or o in ("DISABLED", "OFF"):
+                overage["未开启"] += 1
+            else:
+                overage["其他"] += 1
+        text.insert("end", "\n超额状态\n", "h1")
+        for s, c in overage.items():
+            pct = c * 100 / total if total else 0
+            bar = "█" * int(pct / 4)
+            tag = "ok" if s == "已开启" else ("dim" if s == "未开启" else "warn")
+            text.insert("end", f"  {s:<14}", "k")
+            text.insert("end", f"{c:>4}", tag)
+            text.insert("end", f"  ({pct:5.1f}%)  ", "dim")
+            text.insert("end", f"{bar}\n", "bar")
+
+        # ── 5. 用量分布 ──
+        usage_buckets = {"未查询": 0, "0%": 0, "0-50%": 0, "50-90%": 0, "90-100%": 0, "超额(100%+)": 0}
+        total_usage = 0
+        total_limit = 0
+        for r in rows:
+            limit = r["usageLimit"] or 0
+            cur = r["currentUsage"] or 0
+            total_usage += cur
+            total_limit += limit
+            if not limit:
+                usage_buckets["未查询"] += 1
+                continue
+            pct = cur * 100 / limit
+            if pct == 0:
+                usage_buckets["0%"] += 1
+            elif pct <= 50:
+                usage_buckets["0-50%"] += 1
+            elif pct <= 90:
+                usage_buckets["50-90%"] += 1
+            elif pct <= 100:
+                usage_buckets["90-100%"] += 1
+            else:
+                usage_buckets["超额(100%+)"] += 1
+        text.insert("end", "\n用量分布\n", "h1")
+        for s, c in usage_buckets.items():
+            pct = c * 100 / total if total else 0
+            bar = "█" * int(pct / 4)
+            tag = ("warn" if s in ("90-100%", "超额(100%+)") else
+                   ("ok" if s in ("0%", "0-50%") else "dim"))
+            text.insert("end", f"  {s:<14}", "k")
+            text.insert("end", f"{c:>4}", tag)
+            text.insert("end", f"  ({pct:5.1f}%)  ", "dim")
+            text.insert("end", f"{bar}\n", "bar")
+
+        # ── 6. 总用量统计 ──
+        text.insert("end", "\n用量汇总\n", "h1")
+        text.insert("end", f"  累计已用:        ", "k")
+        text.insert("end", f"{total_usage:,}\n", "v")
+        text.insert("end", f"  累计额度:        ", "k")
+        text.insert("end", f"{total_limit:,}\n", "v")
+        text.insert("end", f"  剩余额度:        ", "k")
+        remain = total_limit - total_usage
+        text.insert("end", f"{remain:,}", "ok" if remain > 0 else "warn")
+        if total_limit:
+            text.insert("end", f"  ({remain*100/total_limit:.1f}%)\n", "dim")
+        else:
+            text.insert("end", "\n")
+        text.insert("end", f"  整体使用率:      ", "k")
+        if total_limit:
+            usage_pct = total_usage * 100 / total_limit
+            tag = "err" if usage_pct >= 90 else ("warn" if usage_pct >= 50 else "ok")
+            text.insert("end", f"{usage_pct:.1f}%\n", tag)
+        else:
+            text.insert("end", "暂无数据\n", "dim")
+
+        # ── 7. 超额费用 ──
+        total_charges = sum(float(r["overageCharges"] or 0) for r in rows)
+        if total_charges > 0:
+            text.insert("end", "\n超额费用\n", "h1")
+            text.insert("end", f"  累计费用:        ", "k")
+            text.insert("end", f"${total_charges:.2f}\n", "warn")
+
+        # ── 8. Token 过期分布 ──
+        now = datetime.now()
+        expire_buckets = {"已过期": 0, "1小时内": 0, "1-24小时": 0, "1-7天": 0, "7天以上": 0, "无数据": 0}
+        for r in rows:
+            ea = r["expiresAt"]
+            if not ea:
+                expire_buckets["无数据"] += 1
+                continue
+            dt = None
+            for fmt in ("%Y-%m-%dT%H:%M:%S.000Z", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    dt = datetime.strptime(ea, fmt)
+                    break
+                except ValueError:
+                    continue
+            if not dt:
+                expire_buckets["无数据"] += 1
+                continue
+            delta = (dt - now).total_seconds()
+            if delta < 0:
+                expire_buckets["已过期"] += 1
+            elif delta < 3600:
+                expire_buckets["1小时内"] += 1
+            elif delta < 86400:
+                expire_buckets["1-24小时"] += 1
+            elif delta < 86400 * 7:
+                expire_buckets["1-7天"] += 1
+            else:
+                expire_buckets["7天以上"] += 1
+        text.insert("end", "\nToken 过期分布\n", "h1")
+        for s, c in expire_buckets.items():
+            pct = c * 100 / total if total else 0
+            bar = "█" * int(pct / 4)
+            tag = ("err" if s in ("已过期", "1小时内") else
+                   ("warn" if s == "1-24小时" else
+                    ("ok" if s == "7天以上" else "dim")))
+            text.insert("end", f"  {s:<14}", "k")
+            text.insert("end", f"{c:>4}", tag)
+            text.insert("end", f"  ({pct:5.1f}%)  ", "dim")
+            text.insert("end", f"{bar}\n", "bar")
+
+        # ── 9. 最近查询时间 ──
+        queried = [r for r in rows if r["lastQueryTime"]]
+        text.insert("end", "\n查询情况\n", "h1")
+        text.insert("end", f"  已查询账号:      ", "k")
+        text.insert("end", f"{len(queried)}/{total}\n", "v")
+        if queried:
+            latest = max(queried, key=lambda r: r["lastQueryTime"])
+            text.insert("end", f"  最近一次查询:    ", "k")
+            text.insert("end", f"{latest['lastQueryTime']}  ({latest['email']})\n", "v")
+
+        text.configure(state="disabled")
+
+        # 底部按钮
+        btn_frame = ttk.Frame(win, padding=(16, 4, 16, 12))
+        btn_frame.pack(fill="x")
+
+        def _refresh():
+            win.destroy()
+            self._show_account_analytics()
+
+        def _copy_report():
+            text.configure(state="normal")
+            content = text.get("1.0", "end")
+            text.configure(state="disabled")
+            self.clipboard_clear()
+            self.clipboard_append(content)
+            messagebox.showinfo("提示", "已复制到剪贴板", parent=win)
+
+        ttk.Button(btn_frame, text="刷新", command=_refresh).pack(side="left", padx=(0, 5))
+        ttk.Button(btn_frame, text="复制报告", command=_copy_report).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="关闭", style="Red.TButton",
+                   command=win.destroy).pack(side="right")
+
+    # ─── Usage & Batch Actions ─────────────────
     def _query_all_usage(self):
         if self.running:
             return
@@ -2623,11 +3311,9 @@ class App(tk.Tk):
             messagebox.showinfo("提示", "数据库中无账号")
             return
         self.running = True
-        self.usage_progress["value"] = 0
-        self.usage_progress["maximum"] = len(rows)
-
-        for item in self.usage_tree.get_children():
-            self.usage_tree.delete(item)
+        self.acc_progress["value"] = 0
+        self.acc_progress["maximum"] = len(rows)
+        self._log("开始查询所有账号额度...")
 
         def _do():
             total_used = 0
@@ -2638,14 +3324,12 @@ class App(tk.Tk):
                 row_id = row["id"]
                 email = row["email"] or ""
                 provider = row["provider"] or ""
+                iid = str(row_id)
 
                 access_token, err = get_valid_token(row, self.conn)
                 if not access_token:
-                    self.after(0, lambda rid=row_id, e=email, p=provider:
-                        self.usage_tree.insert("", "end", iid=str(rid), values=(
-                            rid, e, p, "-", "错误", "-", "-", "-", "-", "-"
-                        )))
-                    self.after(0, lambda v=i: self.usage_progress.configure(value=v))
+                    self.after(0, lambda i2=iid: self.acc_tree.set(i2, "usage", "Token错误"))
+                    self.after(0, lambda v=i: self.acc_progress.configure(value=v))
                     continue
 
                 profile_arn = row["profileArn"] or FIXED_PROFILE_ARNS.get(provider, "")
@@ -2653,11 +3337,8 @@ class App(tk.Tk):
                     profile_arn = list_profiles(access_token) or ""
 
                 if not profile_arn:
-                    self.after(0, lambda rid=row_id, e=email, p=provider:
-                        self.usage_tree.insert("", "end", iid=str(rid), values=(
-                            rid, e, p, "-", "无ARN", "-", "-", "-", "-", "-"
-                        )))
-                    self.after(0, lambda v=i: self.usage_progress.configure(value=v))
+                    self.after(0, lambda i2=iid: self.acc_tree.set(i2, "usage", "无ARN"))
+                    self.after(0, lambda v=i: self.acc_progress.configure(value=v))
                     continue
 
                 result = query_usage(access_token, profile_arn)
@@ -2685,131 +3366,175 @@ class App(tk.Tk):
                         "subscription": sub_raw,
                     })
 
-                    self.after(0, lambda rid=row_id, e=email, p=provider,
-                               u=used, l=limit, ou=ov_used, oc=ov_cap,
-                               ocost=ov_cost, os_=ov_status, sr=sub_raw:
-                        self.usage_tree.insert("", "end", iid=str(rid), values=(
-                            rid, e, p, format_subscription(sr), f"{u}/{l}", str(l),
-                            str(ou), str(oc), f"${ocost:.2f}", os_ or "未开启"
-                        )))
+                    usage_str = f"{used}/{limit}"
+                    self.after(0, lambda i2=iid, u=usage_str, o=ov_status or "未开启", s=sub_raw: (
+                        self.acc_tree.set(i2, "usage", u),
+                        self.acc_tree.set(i2, "overage", o),
+                        self.acc_tree.set(i2, "subscription", format_subscription(s)),
+                    ))
                 else:
-                    self.after(0, lambda rid=row_id, e=email, p=provider:
-                        self.usage_tree.insert("", "end", iid=str(rid), values=(
-                            rid, e, p, "-", "查询失败", "-", "-", "-", "-", "-"
-                        )))
+                    self.after(0, lambda i2=iid: self.acc_tree.set(i2, "usage", "查询失败"))
 
-                self.after(0, lambda v=i: self.usage_progress.configure(value=v))
+                self.after(0, lambda v=i: self.acc_progress.configure(value=v))
 
-            self.after(0, lambda: self.lbl_usage_stats.configure(
-                text=f"汇总: 已用 {total_used} | 总额度 {total_limit} | 超额费用 ${total_overage:.2f}"
-            ))
-            self.after(0, self._load_accounts_from_db)
+            msg = f"额度查询完成: 已用 {total_used} | 总额度 {total_limit} | 超额费用 ${total_overage:.2f}"
+            self.after(0, lambda: self._log(msg, "success"))
+            self.after(0, lambda: self.lbl_acc_stats.configure(
+                text=f"已用 {total_used}/{total_limit}  超额 ${total_overage:.2f}"))
             self.running = False
         threading.Thread(target=_do, daemon=True).start()
 
     def _query_selected_usage(self):
-        sel = self.usage_tree.selection() or self.acc_tree.selection()
+        sel = self.acc_tree.selection()
         if not sel:
-            messagebox.showwarning("提示", "请先选择一个账号")
+            messagebox.showwarning("提示", "请先选择账号")
             return
-        row_id = int(sel[0])
+        if self.running:
+            return
+        self.running = True
+        self.acc_progress["value"] = 0
+        self.acc_progress["maximum"] = len(sel)
+        self._log(f"正在查询 {len(sel)} 个账号的额度...")
+
+        def _do():
+            for i, iid in enumerate(sel, 1):
+                row_id = int(iid)
+                row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (row_id,)).fetchone()
+                if not row:
+                    continue
+                access_token, err = get_valid_token(row, self.conn)
+                if not access_token:
+                    self.after(0, lambda i2=iid: self.acc_tree.set(i2, "usage", "Token错误"))
+                    self.after(0, lambda v=i: self.acc_progress.configure(value=v))
+                    continue
+
+                provider = row["provider"] or ""
+                profile_arn = row["profileArn"] or FIXED_PROFILE_ARNS.get(provider, "")
+                if not profile_arn:
+                    profile_arn = list_profiles(access_token) or ""
+                if not profile_arn:
+                    self.after(0, lambda i2=iid: self.acc_tree.set(i2, "usage", "无ARN"))
+                    self.after(0, lambda v=i: self.acc_progress.configure(value=v))
+                    continue
+
+                result = query_usage(access_token, profile_arn)
+                if result["ok"]:
+                    data = result["data"]
+                    bl = data.get("usageBreakdownList", [])
+                    b = bl[0] if bl else {}
+                    used = int(b.get("currentUsage", b.get("currentUsageWithPrecision", 0)))
+                    limit = int(b.get("usageLimit", b.get("usageLimitWithPrecision", 0)))
+                    ov_used = int(b.get("currentOverages", b.get("currentOveragesWithPrecision", 0)))
+                    ov_cap = int(b.get("overageCap", b.get("overageCapWithPrecision", 0)))
+                    ov_cost = float(b.get("overageCharges", 0))
+                    ov_status = data.get("overageConfiguration", {}).get("overageStatus", "")
+                    sub_info = data.get("subscriptionInfo", {})
+                    sub_raw = sub_info.get("subscriptionTitle", "") or sub_info.get("type", "") if sub_info else ""
+
+                    db_update_usage(self.conn, row_id, {
+                        "usageLimit": limit, "currentUsage": used,
+                        "overageCap": ov_cap, "currentOverages": ov_used,
+                        "overageStatus": ov_status, "overageCharges": ov_cost,
+                        "subscription": sub_raw,
+                    })
+
+                    usage_str = f"{used}/{limit}"
+                    self.after(0, lambda i2=iid, u=usage_str, o=ov_status or "未开启", s=sub_raw: (
+                        self.acc_tree.set(i2, "usage", u),
+                        self.acc_tree.set(i2, "overage", o),
+                        self.acc_tree.set(i2, "subscription", format_subscription(s)),
+                    ))
+                else:
+                    self.after(0, lambda i2=iid: self.acc_tree.set(i2, "usage", "查询失败"))
+
+                self.after(0, lambda v=i: self.acc_progress.configure(value=v))
+
+            self.after(0, lambda: self._log(f"额度查询完成 ({len(sel)} 个账号)", "success"))
+            self.running = False
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _query_single_usage(self, iid):
+        row_id = int(iid)
         row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (row_id,)).fetchone()
         if not row:
             return
+        self._log(f"正在查询 {row['email']} 的额度...")
 
-        self.usage_detail.delete("1.0", "end")
-        access_token, err = get_valid_token(row, self.conn)
-        if not access_token:
-            self.usage_detail.insert("end", f"Token 获取失败: {err}\n", "warn")
-            return
+        def _do():
+            access_token, err = get_valid_token(row, self.conn)
+            if not access_token:
+                self.after(0, lambda: self._log(f"Token 获取失败: {err}", "error"))
+                return
 
-        profile_arn = row["profileArn"] or FIXED_PROFILE_ARNS.get(row["provider"] or "", "")
-        if not profile_arn:
-            profile_arn = list_profiles(access_token) or ""
-        if not profile_arn:
-            self.usage_detail.insert("end", "无法获取 profileArn\n", "warn")
-            return
+            provider = row["provider"] or ""
+            profile_arn = row["profileArn"] or FIXED_PROFILE_ARNS.get(provider, "")
+            if not profile_arn:
+                profile_arn = list_profiles(access_token) or ""
+            if not profile_arn:
+                self.after(0, lambda: self._log("无法获取 profileArn", "error"))
+                return
 
-        result = query_usage(access_token, profile_arn)
-        if result["ok"]:
-            self._display_usage_detail(result["data"], row["email"] or "")
-        else:
-            err_data = result.get("error", {})
-            msg = translate_api_error(err_data)
-            self.usage_detail.insert("end", f"查询失败: {msg}\n", "warn")
+            result = query_usage(access_token, profile_arn)
+            if result["ok"]:
+                data = result["data"]
+                bl = data.get("usageBreakdownList", [])
+                b = bl[0] if bl else {}
+                used = int(b.get("currentUsage", b.get("currentUsageWithPrecision", 0)))
+                limit = int(b.get("usageLimit", b.get("usageLimitWithPrecision", 0)))
+                ov_used = int(b.get("currentOverages", b.get("currentOveragesWithPrecision", 0)))
+                ov_cap = int(b.get("overageCap", b.get("overageCapWithPrecision", 0)))
+                ov_cost = float(b.get("overageCharges", 0))
+                ov_status = data.get("overageConfiguration", {}).get("overageStatus", "")
+                sub_info = data.get("subscriptionInfo", {})
+                sub_raw = sub_info.get("subscriptionTitle", "") or sub_info.get("type", "") if sub_info else ""
 
-    def _on_usage_select(self, event):
-        sel = self.usage_tree.selection()
-        if not sel:
-            return
-        row_id = int(sel[0])
-        row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (row_id,)).fetchone()
-        if not row:
-            return
-        self.usage_detail.delete("1.0", "end")
-        self.usage_detail.insert("end", "  账号: ", "key")
-        self.usage_detail.insert("end", f"{row['email']}\n", "val")
-        self.usage_detail.insert("end", "  登录方式: ", "key")
-        self.usage_detail.insert("end", f"{row['provider']} / {row['authMethod']}\n", "val")
-        self.usage_detail.insert("end", "  基础额度: ", "key")
-        limit = row["usageLimit"] or 0
-        used = row["currentUsage"] or 0
-        pct = (used / limit * 100) if limit > 0 else 0
-        tag = "ok" if pct < 80 else "warn"
-        self.usage_detail.insert("end", f"{used}/{limit} ({pct:.1f}%)\n", tag)
-        self.usage_detail.insert("end", "  超额已用: ", "key")
-        self.usage_detail.insert("end", f"{row['currentOverages'] or 0}/{row['overageCap'] or 0}\n", "val")
-        self.usage_detail.insert("end", "  超额费用: ", "key")
-        self.usage_detail.insert("end", f"${row['overageCharges'] or 0:.2f}\n", "val")
-        self.usage_detail.insert("end", "  超额状态: ", "key")
-        self.usage_detail.insert("end", f"{row['overageStatus'] or '未开启'}\n", "val")
-        self.usage_detail.insert("end", "  上次查询: ", "key")
-        self.usage_detail.insert("end", f"{row['lastQueryTime'] or '从未'}\n", "val")
+                db_update_usage(self.conn, row_id, {
+                    "usageLimit": limit, "currentUsage": used,
+                    "overageCap": ov_cap, "currentOverages": ov_used,
+                    "overageStatus": ov_status, "overageCharges": ov_cost,
+                    "subscription": sub_raw,
+                })
 
-    def _display_usage_detail(self, data, email):
-        self.usage_detail.delete("1.0", "end")
-        self.usage_detail.insert("end", "  账号: ", "key")
-        self.usage_detail.insert("end", f"{email}\n\n", "val")
+                usage_str = f"{used}/{limit}"
+                pct = (used / limit * 100) if limit > 0 else 0
+                lines = [
+                    f"账号: {row['email']}",
+                    f"订阅: {format_subscription(sub_raw)}",
+                    f"基础额度: {used}/{limit} ({pct:.1f}%)",
+                    f"超额已用: {ov_used}/{ov_cap}",
+                    f"超额费用: ${ov_cost:.2f}",
+                    f"超额状态: {ov_status or '未开启'}",
+                ]
+                self.after(0, lambda i2=iid, u=usage_str, o=ov_status or "未开启", s=sub_raw: (
+                    self.acc_tree.set(i2, "usage", u),
+                    self.acc_tree.set(i2, "overage", o),
+                    self.acc_tree.set(i2, "subscription", format_subscription(s)),
+                ))
+                self.after(0, lambda m="\n".join(lines): messagebox.showinfo("额度详情", m))
+            else:
+                err_data = result.get("error", {})
+                msg = translate_api_error(err_data)
+                self.after(0, lambda: self._log(f"查询失败: {msg}", "error"))
+        threading.Thread(target=_do, daemon=True).start()
 
-        breakdown_list = data.get("usageBreakdownList", [])
-        if not breakdown_list:
-            self.usage_detail.insert("end", "  无用量数据\n", "warn")
-            return
-
-        for b in breakdown_list:
-            display = b.get("displayName", b.get("resourceType", "UNKNOWN"))
-            used = int(b.get("currentUsage", b.get("currentUsageWithPrecision", 0)))
-            limit = int(b.get("usageLimit", b.get("usageLimitWithPrecision", 0)))
-            ov_used = int(b.get("currentOverages", b.get("currentOveragesWithPrecision", 0)))
-            ov_cap = int(b.get("overageCap", b.get("overageCapWithPrecision", 0)))
-            ov_rate = b.get("overageRate", 0)
-            ov_charges = b.get("overageCharges", 0)
-            unit = b.get("unit", "")
-
-            self.usage_detail.insert("end", f"  [{display}]\n", "key")
-            pct = (used / limit * 100) if limit > 0 else 0
-            tag = "ok" if pct < 80 else "warn"
-            self.usage_detail.insert("end", f"    基础: {used}/{limit} ({pct:.1f}%)\n", tag)
-            self.usage_detail.insert("end", f"    超额: {ov_used}/{ov_cap}  ", "val")
-            self.usage_detail.insert("end", f"费率: ${ov_rate}/{unit.lower()}  ", "val")
-            self.usage_detail.insert("end", f"费用: ${ov_charges:.2f}\n", "val")
-
-    # ─── Tab 3 Actions: 批量操作 ─────────────────────────────────────────
+    # ─── Batch Actions (merged into accounts tab) ─────────────────────────
     def _batch_enable_overage(self):
         if self.running:
             return
-        rows = db_get_all(self.conn)
+        sel = self.acc_tree.selection()
+        rows_all = db_get_all(self.conn)
+        if sel:
+            sel_ids = {int(s) for s in sel}
+            rows = [r for r in rows_all if r["id"] in sel_ids]
+        else:
+            rows = rows_all
         if not rows:
-            messagebox.showinfo("提示", "数据库中无账号")
+            messagebox.showinfo("提示", "没有可操作的账号")
             return
         self.running = True
-        self.batch_progress["value"] = 0
-        self.batch_progress["maximum"] = len(rows)
-
-        for item in self.batch_tree.get_children():
-            self.batch_tree.delete(item)
-
-        self._blog(f"开始批量开启超额... (共 {len(rows)} 个账号)")
+        self.acc_progress["value"] = 0
+        self.acc_progress["maximum"] = len(rows)
+        self._log(f"开始批量开启超额... (共 {len(rows)} 个账号)")
 
         def _do():
             success = 0
@@ -2818,56 +3543,45 @@ class App(tk.Tk):
             try:
                 for i, row in enumerate(rows, 1):
                     if not self.running:
-                        self.after(0, lambda: self._blog("批量操作已停止", "warn"))
+                        self.after(0, lambda: self._log("批量操作已停止", "warn"))
                         break
                     row_id = row["id"]
                     email = row["email"] or ""
                     provider = row["provider"] or ""
+                    iid = str(row_id)
                     self.after(0, lambda idx=i, total=len(rows), e=email:
-                        self._blog(f"[{idx}/{total}] 处理: {e}", "info"))
+                        self._log(f"[{idx}/{total}] 处理: {e}"))
 
                     if row["overageStatus"] == "ENABLED":
-                        self.after(0, lambda rid=row_id, e=email, p=provider:
-                            self.batch_tree.insert("", "end", iid=str(rid), values=(
-                                rid, e, p, "开启超额", "已开启(跳过)"
-                            )))
+                        self.after(0, lambda i2=iid: self.acc_tree.set(i2, "overage", "已开启"))
                         skipped += 1
-                        self.after(0, lambda v=i: self.batch_progress.configure(value=v))
+                        self.after(0, lambda v=i: self.acc_progress.configure(value=v))
                         continue
 
-                    # 跳过已知 Free 账号（仅根据本地已有字段判断，不发网络请求）
-                    sub = row.get("subscription", "") or ""
+                    sub = (row["subscription"] or "")
                     sub_lower = sub.lower()
                     if sub_lower and ("free" in sub_lower and "pro" not in sub_lower and "power" not in sub_lower):
-                        display = format_subscription(sub)
-                        self.after(0, lambda rid=row_id, e=email, p=provider, d=display:
-                            self.batch_tree.insert("", "end", iid=str(rid), values=(
-                                rid, e, p, "开启超额", f"{d}不支持(跳过)"
-                            )))
+                        self.after(0, lambda i2=iid: self.acc_tree.set(i2, "overage", "不支持"))
                         skipped += 1
-                        self.after(0, lambda v=i: self.batch_progress.configure(value=v))
+                        self.after(0, lambda v=i: self.acc_progress.configure(value=v))
                         continue
 
                     access_token, err = get_valid_token(row, self.conn)
                     if not access_token:
-                        self.after(0, lambda rid=row_id, e=email, p=provider, er=err:
-                            self.batch_tree.insert("", "end", iid=str(rid), values=(
-                                rid, e, p, "开启超额", f"Token错误: {er}"
-                            )))
+                        self.after(0, lambda i2=iid, e=email, er=err:
+                            self._log(f"{e}: Token错误 {er}", "error"))
+                        self.after(0, lambda i2=iid: self.acc_tree.set(i2, "overage", "Token错误"))
                         failed += 1
-                        self.after(0, lambda v=i: self.batch_progress.configure(value=v))
+                        self.after(0, lambda v=i: self.acc_progress.configure(value=v))
                         continue
 
                     profile_arn = row["profileArn"] or FIXED_PROFILE_ARNS.get(provider, "")
                     if not profile_arn:
                         profile_arn = list_profiles(access_token) or ""
                     if not profile_arn:
-                        self.after(0, lambda rid=row_id, e=email, p=provider:
-                            self.batch_tree.insert("", "end", iid=str(rid), values=(
-                                rid, e, p, "开启超额", "无法获取 ProfileArn"
-                            )))
+                        self.after(0, lambda i2=iid: self.acc_tree.set(i2, "overage", "无ARN"))
                         failed += 1
-                        self.after(0, lambda v=i: self.batch_progress.configure(value=v))
+                        self.after(0, lambda v=i: self.acc_progress.configure(value=v))
                         continue
 
                     result = enable_overage(access_token, profile_arn)
@@ -2877,42 +3591,32 @@ class App(tk.Tk):
                             "overageCap": row["overageCap"], "currentOverages": row["currentOverages"],
                             "overageStatus": "ENABLED", "overageCharges": row["overageCharges"],
                         })
-                        self.after(0, lambda rid=row_id, e=email, p=provider:
-                            self.batch_tree.insert("", "end", iid=str(rid), values=(
-                                rid, e, p, "开启超额", "成功"
-                            )))
+                        self.after(0, lambda i2=iid: self.acc_tree.set(i2, "overage", "ENABLED"))
                         success += 1
                     else:
                         err_data = result.get("error", {})
                         msg = translate_api_error(err_data)
-                        # Free 账号 API 返回 FEATURE_NOT_SUPPORTED 时标记为跳过
                         if "不支持" in msg or "FEATURE_NOT_SUPPORTED" in str(err_data):
-                            self.after(0, lambda rid=row_id, e=email, p=provider, m=msg:
-                                self.batch_tree.insert("", "end", iid=str(rid), values=(
-                                    rid, e, p, "开启超额", f"不支持(跳过): {m}"
-                                )))
+                            self.after(0, lambda i2=iid: self.acc_tree.set(i2, "overage", "不支持"))
                             skipped += 1
                         else:
-                            self.after(0, lambda rid=row_id, e=email, p=provider, m=msg:
-                                self.batch_tree.insert("", "end", iid=str(rid), values=(
-                                    rid, e, p, "开启超额", f"失败: {m}"
-                                )))
+                            self.after(0, lambda i2=iid, m=msg: self.acc_tree.set(i2, "overage", m[:10]))
+                            self.after(0, lambda e=email, m=msg: self._log(f"{e}: {m}", "error"))
                             failed += 1
 
-                    self.after(0, lambda v=i: self.batch_progress.configure(value=v))
+                    self.after(0, lambda v=i: self.acc_progress.configure(value=v))
 
                 msg = f"批量超额完成: 成功 {success}, 跳过 {skipped}, 失败 {failed}"
-                self.after(0, lambda: self._blog(msg, "success" if failed == 0 else "warn"))
-                self.after(0, lambda: self.lbl_batch_stats.configure(text=msg))
+                self.after(0, lambda: self._log(msg, "success" if failed == 0 else "warn"))
                 self.after(0, self._load_accounts_from_db)
             except Exception as exc:
-                self.after(0, lambda: self._blog(f"批量超额异常中断: {exc}", "error"))
+                self.after(0, lambda e=str(exc): self._log(f"批量超额异常中断: {e}", "error"))
             finally:
                 self.running = False
         threading.Thread(target=_do, daemon=True).start()
 
     def _inject_selected(self):
-        sel = self.batch_tree.selection() or self.acc_tree.selection()
+        sel = self.acc_tree.selection()
         if not sel:
             messagebox.showwarning("提示", "请先选择要注入的账号")
             return
@@ -2921,20 +3625,35 @@ class App(tk.Tk):
         if not row:
             return
 
-        # Refresh token first if needed
         access_token, err = get_valid_token(row, self.conn)
         if access_token:
-            # Re-read row after potential token update
             row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (row_id,)).fetchone()
 
         ok, msg = inject_account(row)
         if ok:
-            self._blog(f"{row['email']} - {msg}", "success")
+            self._log(f"{row['email']} - {msg}", "success")
             self._refresh_local_status()
         else:
-            self._blog(f"{row['email']} - {msg}", "error")
+            self._log(f"{row['email']} - {msg}", "error")
 
-    # ─── Tab 4 Actions: 本地状态 ─────────────────────────────────────────
+    def _inject_single(self, iid):
+        row_id = int(iid)
+        row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (row_id,)).fetchone()
+        if not row:
+            return
+
+        access_token, err = get_valid_token(row, self.conn)
+        if access_token:
+            row = self.conn.execute("SELECT * FROM accounts WHERE id=?", (row_id,)).fetchone()
+
+        ok, msg = inject_account(row)
+        if ok:
+            self._log(f"{row['email']} - {msg}", "success")
+            self._refresh_local_status()
+        else:
+            self._log(f"{row['email']} - {msg}", "error")
+
+    # ─── Tab 2 Actions: 本地状态 ─────────────────────────────────────────
     def _refresh_local_status(self):
         self.status_text.delete("1.0", "end")
         token = get_local_token_status()

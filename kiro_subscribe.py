@@ -8,10 +8,12 @@ API 流程:
 1. POST /listAvailableSubscriptions → 获取可用套餐（含 subscriptionType）
 2. POST /CreateSubscriptionToken → 获取一次性 Stripe 支付 URL (encodedVerificationUrl)
 
-依赖: requests
+依赖: curl_cffi (优先) / requests (回退)
 """
 import json
 import uuid
+import urllib.request
+import urllib.error
 import requests
 from datetime import datetime
 
@@ -33,6 +35,57 @@ def _headers(access_token):
     }
 
 
+def _aws_post(url, payload, headers, timeout=30):
+    """
+    POST AWS 端点：优先用 curl_cffi (Chrome120 指纹) 绕过 SSL 握手限制，
+    失败时依次回退 requests / urllib。返回 (status_code, json_or_text)。
+    某些网络环境下原生 Python TLS 会被拦截，必须用浏览器指纹才能通信。
+    """
+    body = json.dumps(payload).encode()
+    last_err = None
+
+    # 1. curl_cffi（首选）
+    try:
+        from curl_cffi import requests as _creq
+        r = _creq.post(url, json=payload, headers=headers,
+                       timeout=timeout, impersonate="chrome120", verify=True)
+        try:
+            return r.status_code, r.json()
+        except Exception:
+            return r.status_code, r.text
+    except ImportError:
+        pass
+    except Exception as e:
+        last_err = e
+
+    # 2. requests
+    try:
+        r = requests.post(url, json=payload, headers=headers,
+                          timeout=timeout, verify=False)
+        try:
+            return r.status_code, r.json()
+        except Exception:
+            return r.status_code, r.text
+    except Exception as e:
+        last_err = e
+
+    # 3. urllib 兜底
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            try:
+                return resp.status, json.loads(resp.read())
+            except Exception:
+                return resp.status, ""
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode())
+        except Exception:
+            return e.code, ""
+    except Exception as e:
+        raise last_err or e
+
+
 def list_available_subscriptions(access_token, profile_arn, log=print):
     """
     获取可用订阅套餐列表。
@@ -45,10 +98,8 @@ def list_available_subscriptions(access_token, profile_arn, log=print):
 
     log("查询可用订阅套餐...", "info")
     try:
-        resp = requests.post(url, json=payload, headers=_headers(access_token),
-                             timeout=30, verify=False)
-        if resp.status_code == 200:
-            data = resp.json()
+        status, data = _aws_post(url, payload, _headers(access_token), timeout=30)
+        if status == 200 and isinstance(data, dict):
             plans = data.get("subscriptionPlans", [])
             disclaimer = data.get("disclaimer", [])
             log(f"获取到 {len(plans)} 个套餐", "ok")
@@ -61,9 +112,9 @@ def list_available_subscriptions(access_token, profile_arn, log=print):
                 log(f"  [{sub_type}] {title} - {amount} {currency}", "dbg")
             return {"ok": True, "data": data, "plans": plans, "disclaimer": disclaimer}
         else:
-            error_body = resp.text[:500]
-            log(f"查询套餐失败: HTTP {resp.status_code} - {error_body}", "error")
-            return {"ok": False, "error": {"status": resp.status_code, "body": error_body}}
+            error_body = str(data)[:500]
+            log(f"查询套餐失败: HTTP {status} - {error_body}", "error")
+            return {"ok": False, "error": {"status": status, "body": error_body}}
     except Exception as e:
         log(f"查询套餐异常: {e}", "error")
         return {"ok": False, "error": {"message": str(e)}}
@@ -98,29 +149,27 @@ def create_subscription_token(access_token, profile_arn, subscription_type,
 
     log(f"创建订阅 Token (type={subscription_type})...", "info")
     try:
-        resp = requests.post(url, json=payload, headers=_headers(access_token),
-                             timeout=30, verify=False)
-        if resp.status_code == 200:
-            data = resp.json()
+        status, data = _aws_post(url, payload, _headers(access_token), timeout=30)
+        if status == 200 and isinstance(data, dict):
             encoded_url = data.get("encodedVerificationUrl", "")
-            status = data.get("status", "")
+            sub_status = data.get("status", "")
             token = data.get("token", "")
             if encoded_url:
-                log(f"获取支付 URL 成功 (status={status})", "ok")
+                log(f"获取支付 URL 成功 (status={sub_status})", "ok")
                 log(f"[重要] 支付 URL (一次性): {encoded_url}", "warn")
             else:
-                log(f"响应中无 encodedVerificationUrl, status={status}", "warn")
+                log(f"响应中无 encodedVerificationUrl, status={sub_status}", "warn")
             return {
                 "ok": True,
                 "url": encoded_url,
                 "token": token,
-                "status": status,
+                "status": sub_status,
                 "raw": data,
             }
         else:
-            error_body = resp.text[:500]
-            log(f"创建订阅 Token 失败: HTTP {resp.status_code} - {error_body}", "error")
-            return {"ok": False, "error": {"status": resp.status_code, "body": error_body}}
+            error_body = str(data)[:500]
+            log(f"创建订阅 Token 失败: HTTP {status} - {error_body}", "error")
+            return {"ok": False, "error": {"status": status, "body": error_body}}
     except Exception as e:
         log(f"创建订阅 Token 异常: {e}", "error")
         return {"ok": False, "error": {"message": str(e)}}
@@ -192,38 +241,51 @@ def fetch_checkout_page(payment_url, log=print):
 
                 await browser.close()
 
-                # 判断是否 $0 试用
+                # 判断是否 $0 试用: 从页面全文中提取 "due today" 金额
+                import re
                 all_price_text = " ".join(p["text"] for p in elements.get("prices", []))
                 total_due = ""
                 is_free = False
 
-                for i, p in enumerate(elements.get("prices", [])):
-                    txt = p["text"].lower()
-                    if "total" in txt or "due today" in txt:
-                        # 下一个或当前元素可能包含金额
-                        import re
-                        amounts = re.findall(r'\$[\d,.]+', all_price_text)
-                        # 找 "Total due today" 后面的金额
-                        for pi in elements["prices"][i:]:
-                            m = re.search(r'\$([\d,.]+)', pi["text"])
-                            if m:
-                                total_due = f"${m.group(1)}"
-                                if float(m.group(1).replace(",", "")) == 0:
-                                    is_free = True
-                                break
+                # 方法1: 在价格元素中找 "due today" / "total" 相关文本
+                for p in elements.get("prices", []):
+                    txt = p["text"]
+                    m = re.search(r'\$([\d,.]+)', txt)
+                    if m and ("total" in txt.lower() or "due today" in txt.lower()):
+                        total_due = f"${m.group(1)}"
+                        if float(m.group(1).replace(",", "")) == 0:
+                            is_free = True
+                        break
 
+                # 方法2: 找 "total"/"due today" 元素后紧跟的金额元素
                 if not total_due:
-                    # fallback: 检查是否有 $0.00
+                    prices = elements.get("prices", [])
+                    for i, p in enumerate(prices):
+                        txt = p["text"].lower()
+                        if "total" in txt or "due today" in txt:
+                            for pi in prices[i:]:
+                                m = re.search(r'\$([\d,.]+)', pi["text"])
+                                if m:
+                                    total_due = f"${m.group(1)}"
+                                    if float(m.group(1).replace(",", "")) == 0:
+                                        is_free = True
+                                    break
+                            break
+
+                # 方法3: fallback — 全文搜索 $0.00
+                if not total_due:
                     if "$0.00" in all_price_text:
                         is_free = True
                         total_due = "$0.00"
+                    else:
+                        # 找到任意金额作为 total_due
+                        m = re.search(r'\$([\d,.]+)', all_price_text)
+                        if m:
+                            total_due = f"${m.group(1)}"
+                            if float(m.group(1).replace(",", "")) == 0:
+                                is_free = True
 
-                log(f"  页面标题: {elements['headers'][0]['text'] if elements['headers'] else 'N/A'}", "dbg")
-                log(f"  价格信息: {[p['text'] for p in elements['prices']]}", "dbg")
                 log(f"  今日应付: {total_due}", "info")
-                log(f"  是否 $0 试用: {is_free}", "info")
-                log(f"  输入框: {len(elements['inputs'])} 个", "dbg")
-                log(f"  按钮: {[b['text'] for b in elements['buttons'] if b['text']]}", "dbg")
 
                 return {
                     "is_free_trial": is_free,
@@ -245,6 +307,95 @@ def fetch_checkout_page(payment_url, log=print):
     except Exception:
         return asyncio.run(_fetch())
 
+
+async def fetch_checkout_page_async(payment_url, log=print):
+    """fetch_checkout_page 的 async 版本，可直接 await"""
+    import asyncio
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        log("playwright 未安装，跳过页面元素获取", "warn")
+        return None
+
+    import re
+
+    log("获取支付页面元素...", "info")
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page(
+                viewport={"width": 1280, "height": 900}, locale="en-US"
+            )
+            await page.goto(payment_url, timeout=60000, wait_until="domcontentloaded")
+            await asyncio.sleep(10)
+
+            elements = await page.evaluate("""() => {
+                const result = {prices: [], headers: [], buttons: [], inputs: []};
+                document.querySelectorAll('*').forEach(el => {
+                    const text = (el.innerText || el.textContent || '').trim();
+                    if (text && text.length < 200 && el.children.length === 0) {
+                        if (/\\$[\\d,.]+|free|trial|0\\.00|total|subtotal|per month|due today/i.test(text)) {
+                            result.prices.push({tag: el.tagName, text: text});
+                        }
+                    }
+                });
+                document.querySelectorAll('h1, h2, h3, h4').forEach(el => {
+                    const text = (el.innerText || '').trim();
+                    if (text) result.headers.push({tag: el.tagName, text: text});
+                });
+                return result;
+            }""")
+
+            await browser.close()
+
+            all_price_text = " ".join(item["text"] for item in elements.get("prices", []))
+            total_due = ""
+            is_free = False
+
+            for item in elements.get("prices", []):
+                txt = item["text"]
+                m = re.search(r'\$([\d,.]+)', txt)
+                if m and ("total" in txt.lower() or "due today" in txt.lower()):
+                    total_due = f"${m.group(1)}"
+                    if float(m.group(1).replace(",", "")) == 0:
+                        is_free = True
+                    break
+
+            if not total_due:
+                prices = elements.get("prices", [])
+                for i, item in enumerate(prices):
+                    txt = item["text"].lower()
+                    if "total" in txt or "due today" in txt:
+                        for pi in prices[i:]:
+                            m = re.search(r'\$([\d,.]+)', pi["text"])
+                            if m:
+                                total_due = f"${m.group(1)}"
+                                if float(m.group(1).replace(",", "")) == 0:
+                                    is_free = True
+                                break
+                        break
+
+            if not total_due:
+                if "$0.00" in all_price_text:
+                    is_free = True
+                    total_due = "$0.00"
+                else:
+                    m = re.search(r'\$([\d,.]+)', all_price_text)
+                    if m:
+                        total_due = f"${m.group(1)}"
+                        if float(m.group(1).replace(",", "")) == 0:
+                            is_free = True
+
+            log(f"  今日应付: {total_due}", "info")
+
+            return {
+                "is_free_trial": is_free,
+                "total_due_today": total_due,
+                "elements": elements,
+            }
+    except Exception as e:
+        log(f"获取支付页面元素失败: {e}", "error")
+        return None
 
 def subscribe_pro(access_token, profile_arn=None, provider="BuilderId",
                   subscription_type=None, log=print):
